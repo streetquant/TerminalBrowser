@@ -81,6 +81,22 @@ impl Drop for InputPermit {
     }
 }
 
+pub(crate) struct BatchInputPermit {
+    pane_id: PaneId,
+    device_id: DeviceId,
+    token: ControllerToken,
+    first_sequence: u64,
+    last_sequence: u64,
+    last_digest: [u8; 32],
+    in_flight: Arc<AtomicBool>,
+}
+
+impl Drop for BatchInputPermit {
+    fn drop(&mut self) {
+        self.in_flight.store(false, Ordering::Release);
+    }
+}
+
 pub(crate) enum InputDecision {
     Execute(InputPermit),
     Duplicate(TerminalControlView),
@@ -703,6 +719,116 @@ impl TerminalService {
         ))
     }
 
+    pub(crate) async fn authorize_raw_batch(
+        &self,
+        pane_id: &str,
+        device_id: &str,
+        frames: &[(u64, Vec<u8>)],
+        domain: &[u8],
+        now_unix_ms: u64,
+    ) -> Result<Option<BatchInputPermit>, TerminalError> {
+        let Some((first_sequence, _)) = frames.first() else {
+            return Ok(None);
+        };
+        let Some((last_sequence, last_bytes)) = frames.last() else {
+            return Ok(None);
+        };
+        let total_bytes: usize = frames.iter().map(|(_, bytes)| bytes.len()).sum();
+        if total_bytes == 0 || total_bytes > MAX_TERMINAL_INPUT_BYTES {
+            return Err(TerminalError::InputTooLarge {
+                actual: total_bytes,
+                maximum: MAX_TERMINAL_INPUT_BYTES,
+            });
+        }
+        let pane_id = PaneId::new(pane_id)?;
+        let device_id = DeviceId::new(device_id)?;
+        let mut state = self.state.lock().await;
+        let token = owned_token(&mut state, &pane_id, &device_id, now_unix_ms)?;
+        let slot = state
+            .slots
+            .get(&pane_id)
+            .ok_or(TerminalError::NotController)?;
+        if slot.input_is_indeterminate() {
+            return Err(TerminalError::Indeterminate);
+        }
+        if slot.in_flight.is_some() {
+            return Err(TerminalError::Busy);
+        }
+        if *first_sequence != slot.next_sequence {
+            return Ok(None);
+        }
+        let _next_after = last_sequence
+            .checked_add(1)
+            .ok_or(TerminalError::SequenceOverflow)?;
+        state.registry.authorize_input(&token, now_unix_ms)?;
+        let in_flight = Arc::new(AtomicBool::new(true));
+        state
+            .slots
+            .get_mut(&pane_id)
+            .ok_or(TerminalError::NotController)?
+            .in_flight = Some(Arc::clone(&in_flight));
+        Ok(Some(BatchInputPermit {
+            pane_id,
+            device_id,
+            token,
+            first_sequence: *first_sequence,
+            last_sequence: *last_sequence,
+            last_digest: input_digest(domain, last_bytes),
+            in_flight,
+        }))
+    }
+
+    pub(crate) async fn complete_raw_batch(
+        &self,
+        permit: BatchInputPermit,
+        outcome: InputOutcome,
+        now_unix_ms: u64,
+    ) -> Result<TerminalControlView, TerminalError> {
+        let mut state = self.state.lock().await;
+        let token = owned_token(&mut state, &permit.pane_id, &permit.device_id, now_unix_ms)?;
+        if token.generation() != permit.token.generation()
+            || token.epoch() != permit.token.epoch()
+            || token.lease_id() != permit.token.lease_id()
+        {
+            return Err(TerminalError::NotController);
+        }
+        state.registry.authorize_input(&token, now_unix_ms)?;
+        let slot = state
+            .slots
+            .get_mut(&permit.pane_id)
+            .ok_or(TerminalError::NotController)?;
+        if slot.next_sequence != permit.first_sequence
+            || slot.indeterminate
+            || !slot
+                .in_flight
+                .as_ref()
+                .is_some_and(|active| Arc::ptr_eq(active, &permit.in_flight))
+        {
+            return Err(TerminalError::NotController);
+        }
+        match outcome {
+            InputOutcome::Committed => {
+                let next_sequence = permit
+                    .last_sequence
+                    .checked_add(1)
+                    .ok_or(TerminalError::SequenceOverflow)?;
+                slot.last_receipt = Some(InputReceipt {
+                    sequence: permit.last_sequence,
+                    digest: permit.last_digest,
+                });
+                slot.next_sequence = next_sequence;
+            }
+            InputOutcome::Indeterminate => slot.indeterminate = true,
+        }
+        slot.in_flight = None;
+        Ok(view_locked(
+            &mut state,
+            &permit.pane_id,
+            &permit.device_id,
+            now_unix_ms,
+        ))
+    }
+
     async fn load_and_paste(
         &self,
         tmux_target: &str,
@@ -1213,6 +1339,44 @@ mod tests {
                 .unwrap_or_else(|error| panic!("status: {error}"))
                 .mine
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn raw_batch_authorizes_contiguous_frames_and_preserves_last_receipt() {
+        let service = service();
+        service
+            .acquire("pane-1", "device-1", 10, false)
+            .await
+            .unwrap_or_else(|error| panic!("acquire: {error}"));
+        let mismatched = service
+            .authorize_raw_batch(
+                "pane-1",
+                "device-1",
+                &[(2, b"b".to_vec()), (3, b"c".to_vec())],
+                b"websocket-raw",
+                11,
+            )
+            .await
+            .unwrap_or_else(|error| panic!("mismatched batch: {error}"));
+        assert!(mismatched.is_none());
+
+        let frames = vec![(1, b"a".to_vec()), (2, b"b".to_vec()), (3, b"c".to_vec())];
+        let permit = service
+            .authorize_raw_batch("pane-1", "device-1", &frames, b"websocket-raw", 12)
+            .await
+            .unwrap_or_else(|error| panic!("authorize batch: {error}"))
+            .unwrap_or_else(|| panic!("expected batch permit"));
+        let committed = service
+            .complete_raw_batch(permit, InputOutcome::Committed, 13)
+            .await
+            .unwrap_or_else(|error| panic!("complete batch: {error}"));
+        assert_eq!(committed.next_sequence, Some(4));
+        assert!(matches!(
+            service
+                .authorize_input("pane-1", "device-1", 3, b"websocket-raw", b"c", 14)
+                .await,
+            Ok(InputDecision::Duplicate(_))
+        ));
     }
 
     #[tokio::test(flavor = "current_thread")]

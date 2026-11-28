@@ -24,7 +24,7 @@ const PIPE_READ_CHUNK_BYTES: usize = 64 * 1024;
 const MAX_PIPE_BACKLOG_BYTES: usize = 4 * 1024 * 1024;
 const COALESCE_WINDOW: Duration = Duration::from_millis(150);
 const MAX_COALESCE_BATCH_BYTES: usize = 256 * 1024;
-const IDLE_GEOMETRY_INTERVAL: Duration = Duration::from_secs(2);
+const IDLE_GEOMETRY_INTERVAL: Duration = Duration::from_secs(6);
 const ACTIVE_GEOMETRY_INTERVAL: Duration = Duration::from_millis(500);
 const INITIAL_REPLAY_WAIT: Duration = Duration::from_secs(3);
 
@@ -760,7 +760,30 @@ impl GeometryWatcher {
     }
 }
 
+fn lower_background_priority() {
+    // Yield CPU and block-I/O priority so 290+ background journal sinks never
+    // preempt single-threaded `tmux: server` or interactive shells under load.
+    // SAFETY: `setpriority` and `SYS_ioprio_set` target only the current leaf
+    // recorder process (`who = 0`) with valid constant arguments.
+    unsafe {
+        let _ = libc::setpriority(libc::PRIO_PROCESS, 0, 10);
+        #[cfg(target_os = "linux")]
+        {
+            const IOPRIO_WHO_PROCESS: libc::c_int = 1;
+            const IOPRIO_CLASS_BE: libc::c_int = 2;
+            const IOPRIO_PRIO_VALUE_BE_LOW: libc::c_int = (IOPRIO_CLASS_BE << 13) | 7;
+            let _ = libc::syscall(
+                libc::SYS_ioprio_set,
+                IOPRIO_WHO_PROCESS,
+                0 as libc::c_int,
+                IOPRIO_PRIO_VALUE_BE_LOW,
+            );
+        }
+    }
+}
+
 fn record_pipe(args: &Args) -> io::Result<()> {
+    lower_background_priority();
     let pane = parse_proc_stat(args.pane_pid)
         .ok_or_else(|| invalid("recording pane process unavailable"))?;
     let server = parse_proc_stat(args.server_pid)

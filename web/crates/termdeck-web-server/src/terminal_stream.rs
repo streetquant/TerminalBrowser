@@ -5,7 +5,7 @@ use crate::terminal_http::{
     TerminalControlView, TerminalError, TerminalService,
 };
 use axum::extract::ws::{Message, WebSocket};
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{FutureExt, SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::error::Error;
@@ -378,6 +378,7 @@ async fn run_terminal_socket_inner(
     .await?;
 
     let (mut sender, mut receiver) = socket.split();
+    let mut pending_client_messages: VecDeque<Result<Message, axum::Error>> = VecDeque::new();
     let mut heartbeat = interval(HEARTBEAT_INTERVAL);
     heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut session_check = interval(SESSION_CHECK_INTERVAL);
@@ -424,7 +425,13 @@ async fn run_terminal_socket_inner(
                     }
                 }
             }
-            message = receiver.next() => {
+            message = async {
+                if let Some(buffered) = pending_client_messages.pop_front() {
+                    Some(buffered)
+                } else {
+                    receiver.next().await
+                }
+            } => {
                 let Some(message) = message else {
                     break;
                 };
@@ -448,6 +455,110 @@ async fn run_terminal_socket_inner(
                             writer_active = control_view.mine;
                             control.set_writer_mode(writer_active, viewport_geometry).await?;
                             send_sink_json(&mut sender, &ControlEvent { r#type: "control", control: &control_view, focused: false }).await?;
+                        }
+                        if kind == InputKind::Raw && bytes.len() <= INPUT_CHUNK_BYTES {
+                            let mut raw_frames = Vec::with_capacity(8);
+                            let mut raw_messages = Vec::with_capacity(8);
+                            let mut coalesced = Vec::with_capacity(bytes.len().max(64));
+                            raw_frames.push((sequence, bytes.to_vec()));
+                            coalesced.extend_from_slice(bytes);
+                            let mut last_seq = sequence;
+                            while raw_frames.len() < 64 && pending_client_messages.is_empty() {
+                                let Some(next_item) = receiver.next().now_or_never() else {
+                                    break;
+                                };
+                                let Some(next_result) = next_item else {
+                                    break;
+                                };
+                                match next_result {
+                                    Ok(Message::Binary(next_bin)) => {
+                                        if let Ok((next_seq, next_bytes, InputKind::Raw)) =
+                                            parse_input_frame(next_bin.as_ref())
+                                            && last_seq.checked_add(1) == Some(next_seq)
+                                            && coalesced.len().saturating_add(next_bytes.len())
+                                                <= INPUT_CHUNK_BYTES
+                                        {
+                                            raw_frames.push((next_seq, next_bytes.to_vec()));
+                                            coalesced.extend_from_slice(next_bytes);
+                                            raw_messages.push(next_bin);
+                                            last_seq = next_seq;
+                                        } else {
+                                            pending_client_messages
+                                                .push_back(Ok(Message::Binary(next_bin)));
+                                            break;
+                                        }
+                                    }
+                                    other => {
+                                        pending_client_messages.push_back(other);
+                                        break;
+                                    }
+                                }
+                            }
+                            if raw_frames.len() > 1 {
+                                if let Some(batch_permit) = terminal
+                                    .authorize_raw_batch(
+                                        pane.pane_id.as_str(),
+                                        actor.as_str(),
+                                        &raw_frames,
+                                        InputKind::Raw.domain(),
+                                        unix_ms(),
+                                    )
+                                    .await?
+                                {
+                                    match control.send_input(&coalesced).await {
+                                        Ok(()) => {
+                                            control_view = terminal
+                                                .complete_raw_batch(
+                                                    batch_permit,
+                                                    InputOutcome::Committed,
+                                                    unix_ms(),
+                                                )
+                                                .await?;
+                                            timeout(WEBSOCKET_SEND_TIMEOUT, async {
+                                                for (ack_seq, _) in &raw_frames {
+                                                    let mut ack_view = control_view.clone();
+                                                    ack_view.next_sequence = control_view
+                                                        .next_sequence
+                                                        .map(|_| ack_seq.saturating_add(1));
+                                                    let text = serde_json::to_string(&AckEvent {
+                                                        r#type: "ack",
+                                                        sequence: *ack_seq,
+                                                        control: &ack_view,
+                                                        duplicate: false,
+                                                    })
+                                                    .map_err(StreamError::Json)?;
+                                                    sender
+                                                        .feed(Message::Text(text.into()))
+                                                        .await
+                                                        .map_err(|_| StreamError::ControlClosed)?;
+                                                }
+                                                sender
+                                                    .flush()
+                                                    .await
+                                                    .map_err(|_| StreamError::ControlClosed)
+                                            })
+                                            .await
+                                            .map_err(|_| StreamError::Backpressure)??;
+                                            continue;
+                                        }
+                                        Err(error) => {
+                                            let _result = terminal
+                                                .complete_raw_batch(
+                                                    batch_permit,
+                                                    InputOutcome::Indeterminate,
+                                                    unix_ms(),
+                                                )
+                                                .await;
+                                            return Err(error);
+                                        }
+                                    }
+                                } else {
+                                    for tail_bin in raw_messages.into_iter().rev() {
+                                        pending_client_messages
+                                            .push_front(Ok(Message::Binary(tail_bin)));
+                                    }
+                                }
+                            }
                         }
                         let decision = terminal
                             .authorize_input(
@@ -556,11 +667,9 @@ async fn run_terminal_socket_inner(
                         Ok(value) => value,
                         Err(_error) => terminal.status(pane.pane_id.as_str(), actor.as_str(), unix_ms()).await?,
                     };
-                    if !control_view.mine {
+                    if !control_view.mine && writer_active {
                         writer_active = false;
                         control.set_writer_mode(false, viewport_geometry).await?;
-                    } else if writer_active {
-                        control.set_writer_mode(true, viewport_geometry).await?;
                     }
                     send_sink_json_authed(
                         &mut sender,

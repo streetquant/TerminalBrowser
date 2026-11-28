@@ -168,20 +168,32 @@ impl Runtime {
         if peer.uid() != self.uid {
             return Err(refused("tmux peer owner is foreign"));
         }
-        let peer_exe = fs::metadata(format!("/proc/{pid}/exe"))?;
-        let expected_exe = fs::metadata(executable)?;
-        if (peer_exe.dev(), peer_exe.ino()) != (expected_exe.dev(), expected_exe.ino()) {
-            return Err(refused("tmux peer executable is foreign"));
-        }
-        let environment = fs::read(format!("/proc/{pid}/environ"))?;
-        let expected = format!("TMUX_TMPDIR={}", self.root.display());
-        if !environment
-            .split(|byte| *byte == 0)
-            .any(|field| field == expected.as_bytes())
-        {
-            return Err(refused("tmux peer runtime is foreign"));
-        }
-        self.validate(true)
+        let executable = executable.to_path_buf();
+        let snapshot = Runtime {
+            root: self.root.clone(),
+            device: self.device,
+            inode: self.inode,
+            uid: self.uid,
+            cached_peer: Mutex::new(None),
+        };
+        tokio::task::spawn_blocking(move || {
+            let peer_exe = fs::metadata(format!("/proc/{pid}/exe"))?;
+            let expected_exe = fs::metadata(&executable)?;
+            if (peer_exe.dev(), peer_exe.ino()) != (expected_exe.dev(), expected_exe.ino()) {
+                return Err(refused("tmux peer executable is foreign"));
+            }
+            let environment = fs::read(format!("/proc/{pid}/environ"))?;
+            let expected = format!("TMUX_TMPDIR={}", snapshot.root.display());
+            if !environment
+                .split(|byte| *byte == 0)
+                .any(|field| field == expected.as_bytes())
+            {
+                return Err(refused("tmux peer runtime is foreign"));
+            }
+            snapshot.validate(true)
+        })
+        .await
+        .map_err(|error| io::Error::other(format!("tmux peer verification task failed: {error}")))?
     }
 
     async fn validate_peer_cached(
@@ -232,7 +244,9 @@ pub(crate) async fn command(executable: &Path) -> io::Result<Command> {
     let mut command = Command::new(executable);
     command.env_remove("TMUX");
     if let Some(runtime) = admitted()? {
-        let socket_identity = runtime.validate_socket_identity(true)?;
+        let socket_identity = tokio::task::spawn_blocking(move || runtime.validate_socket_identity(true))
+            .await
+            .map_err(|error| io::Error::other(format!("tmux socket verification task failed: {error}")))??;
         runtime.validate_peer_cached(executable, socket_identity).await?;
         command.arg("-S").arg(runtime.socket());
         command.env("TMUX_TMPDIR", &runtime.root);

@@ -216,7 +216,7 @@ window.T1000TabChrome = (container, { sidebar = false, selectPane, runAction, op
   const MAX_CWD_CHARS = 8192;
   const REFRESH_VISIBLE_MS = 2000;
   const REFRESH_HIDDEN_MS = 15000;
-  const REQUEST_TIMEOUT_MS = 5000;
+  const REQUEST_TIMEOUT_MS = 8000;
   const ABORTED_REQUEST_MESSAGE = "The server took too long to answer.";
   const STATUS_NAMES = new Set([
     "new",
@@ -850,6 +850,7 @@ window.T1000TabChrome = (container, { sidebar = false, selectPane, runAction, op
     let refreshTimer = 0;
     let refreshInFlight = false;
     let refreshRequested = false;
+    let consecutiveRefreshTimeouts = 0;
     let lastWindowEtag = "";
     let disposed = false;
     let lastActionSignature = "";
@@ -1213,18 +1214,27 @@ window.T1000TabChrome = (container, { sidebar = false, selectPane, runAction, op
           ? `${next.window.panes.length} tabs · reconnecting`
           : `${next.window.panes.length} tabs`;
         if (workspaceStatus.textContent !== statusText) workspaceStatus.textContent = statusText;
+        consecutiveRefreshTimeouts = 0;
         clearClientNotice();
         root.dataset.termdeckState = "ready";
       } catch (error) {
-        workspaceStatus.textContent = "Refresh failed";
-        updateShellState(terminalMount ? "degraded" : "error");
-        root.dataset.termdeckState = "error";
-        showClientNotice(
-          isAbortedRequest(error)
-            ? `Window refresh timed out. ${ABORTED_REQUEST_MESSAGE} Retrying.`
-            : `Window refresh failed. ${errorMessage(error)}`,
-          "notice-error",
-        );
+        const aborted = isAbortedRequest(error);
+        consecutiveRefreshTimeouts = aborted ? Math.min(consecutiveRefreshTimeouts + 1, 6) : 0;
+        if (aborted && consecutiveRefreshTimeouts === 1 && envelope && terminalMount) {
+          workspaceStatus.textContent = `${envelope.window.panes.length} tabs · syncing`;
+          updateShellState("degraded");
+          root.dataset.termdeckState = "stale";
+        } else {
+          workspaceStatus.textContent = "Refresh failed";
+          updateShellState(terminalMount ? "degraded" : "error");
+          root.dataset.termdeckState = "error";
+          showClientNotice(
+            aborted
+              ? `Window refresh timed out. ${ABORTED_REQUEST_MESSAGE} Retrying.`
+              : `Window refresh failed. ${errorMessage(error)}`,
+            "notice-error",
+          );
+        }
       } finally {
         refreshInFlight = false;
         root.setAttribute("aria-busy", "false");

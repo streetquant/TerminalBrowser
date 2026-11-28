@@ -21,6 +21,9 @@ termdeck-web-state = { path = "../termdeck-web-state" }
 tokio.workspace = true
 zeroize.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1.1", features = ["mm"] }
+
 [dev-dependencies]
 tower.workspace = true
 

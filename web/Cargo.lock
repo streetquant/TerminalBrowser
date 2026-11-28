@@ -747,6 +747,7 @@ dependencies = [
  "axum",
  "futures-util",
  "getrandom 0.4.3",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",

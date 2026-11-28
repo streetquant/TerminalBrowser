@@ -104,6 +104,7 @@ def test_directory_service_uses_verified_immutable_payload_and_preserves_web(tmp
     assert "WatchdogSec=90s" in unit and "NotifyAccess=main" in unit
     assert "WantedBy=default.target" in unit
     assert "After=termdeck-web-backend.service" in unit
+    assert "CPUWeight=50" in unit and "IOWeight=50" in unit
     assert "PartOf=" not in unit and "BindsTo=" not in unit and "Requires=" not in unit
     assert web.read_text() == "unchanged\n"
     subprocess.run(("/usr/bin/python3", "-I", "-B", str(Path(result["bundle"]) / "launch.py"),

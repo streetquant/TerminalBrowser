@@ -96,11 +96,17 @@ def save_screens(store, backend, root: Path) -> dict:
         if not isinstance(screen_sigs, dict):
             screen_sigs = {}
             backend._durability_screen_sigs = screen_sigs
+        screen_dirs = getattr(backend, "_durability_screen_dirs", None)
+        if not isinstance(screen_dirs, dict):
+            screen_dirs = {}
+            backend._durability_screen_dirs = screen_dirs
+        screens_root = _directory(root / "screens")
         live_sigs = (
             backend.pane_screen_signatures(records, root)
             if hasattr(backend, "pane_screen_signatures")
             else None
         )
+        import zlib
         staged = []
         for index, record in enumerate(records):
             if time.monotonic() >= deadline:
@@ -114,7 +120,10 @@ def save_screens(store, backend, root: Path) -> dict:
                 if not _ID.fullmatch(record.id) or not backend.reconciliation_identity_current(before):
                     raise OSError("screen owner changed")
                 generation = hashlib.sha256(json.dumps([boot, before], sort_keys=True).encode()).hexdigest()
-                directory = _directory(root / "screens" / record.id)
+                directory = screen_dirs.get((screens_root, record.id))
+                if directory is None or not directory.is_dir():
+                    directory = _directory(screens_root / record.id)
+                    screen_dirs[(screens_root, record.id)] = directory
                 target = directory / (generation + ".json")
                 cache_key = (record.id, generation)
                 pane_sig = live_sigs.get(record.id) if live_sigs is not None else None
@@ -124,7 +133,8 @@ def save_screens(store, backend, root: Path) -> dict:
                     and target.exists()
                 ):
                     prev_sig, last_verified = screen_sigs.get(cache_key, (None, 0.0))
-                    if prev_sig == pane_sig and (now_mono - last_verified) < 60.0:
+                    verify_ttl = 180.0 + (zlib.crc32(record.id.encode()) % 120)
+                    if prev_sig == pane_sig and (now_mono - last_verified) < verify_ttl:
                         saved += 1
                         continue
                 result = backend._run(["capture-pane", "-p", "-t", backend.pane_target(record),
@@ -203,6 +213,35 @@ def backup_registry(store, root: Path) -> Path:
             temporary.with_name(temporary.name + "-journal").unlink(missing_ok=True)
 
 
+def _recovery_watch_probe(db_path: Path | None):
+    if db_path is None or not db_path.is_file():
+        return None
+    try:
+        from .storage_fabric import tmux_subprocess_environment
+        with closing(sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=1.0)) as conn:
+            rows = conn.execute(
+                "SELECT id, tmux_name, status FROM sessions "
+                "WHERE external = 0 AND status IN ('running', 'recovery-pending')"
+            ).fetchall()
+        result = subprocess.run(
+            ["/usr/bin/tmux", "list-sessions", "-F", "#{session_name}"],
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+            timeout=2.0,
+            env=tmux_subprocess_environment(materialize=False),
+        )
+        if result.returncode != 0:
+            return None
+        live_names = set(result.stdout.splitlines())
+        missing_running = frozenset(row[0] for row in rows if row[2] == "running" and row[1] not in live_names)
+        pending = frozenset(row[0] for row in rows if row[2] == "recovery-pending" and row[1] not in live_names)
+        return (missing_running, pending)
+    except Exception:
+        return None
+
+
 def watch_recovery(arguments, *, interval=30.0) -> int:
     """Run serial bounded workers. A failed tab is not automatically retried.
 
@@ -214,8 +253,27 @@ def watch_recovery(arguments, *, interval=30.0) -> int:
     stopped = threading.Event()
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, lambda *_: stopped.set())
+    db_path = None
+    args_list = list(arguments)
+    if "--db" in args_list:
+        idx = args_list.index("--db")
+        if idx + 1 < len(args_list):
+            db_path = Path(args_list[idx + 1])
     command = [sys.executable, "-I", "-B", str(Path(sys.argv[0]).resolve()), *arguments]
+    baseline_probe = None
+    last_worker_at = 0.0
     while not stopped.is_set():
+        now_mono = time.monotonic()
+        current_probe = _recovery_watch_probe(db_path) if baseline_probe is not None else None
+        if (
+            baseline_probe is not None
+            and current_probe is not None
+            and current_probe == baseline_probe
+            and (now_mono - last_worker_at) < max(300.0, interval * 10.0)
+        ):
+            if stopped.wait(interval):
+                break
+            continue
         worker = subprocess.Popen(command)
         try:
             while worker.poll() is None:
@@ -230,7 +288,9 @@ def watch_recovery(arguments, *, interval=30.0) -> int:
                             worker.kill()
                     break
         finally:
-            worker.wait()
+            rc = worker.wait()
+        last_worker_at = time.monotonic()
+        baseline_probe = _recovery_watch_probe(db_path) if rc == 0 else None
         if stopped.wait(interval):
             break
     return 0

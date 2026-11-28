@@ -27,10 +27,11 @@ KillSignal=SIGQUIT
 KillMode=control-group
 LimitNOFILE=65536
 TasksMax=1024
+MemoryLow=512M
 MemoryHigh=1G
 MemoryMax=2G
-CPUWeight=200
-IOWeight=200
+CPUWeight=1000
+IOWeight=1000
 StandardOutput=journal
 StandardError=journal
 

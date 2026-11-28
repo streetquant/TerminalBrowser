@@ -1,7 +1,7 @@
 use axum::http::{HeaderMap, HeaderValue, header};
 use std::error::Error;
 use std::fmt;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use termdeck_web_auth::{
     AuthError, AuthSessionId, AuthStore, AuthenticatedDeviceId, AuthenticatedSession,
     BoundedRateLimiter, DeviceRecord, MachineStore, OwnerPasswordStore, PasswordError,
@@ -161,23 +161,28 @@ impl HttpAuth {
             Ok(None) => return None,
             Err(error) => return Some(Err(HttpAuthError::Auth(error))),
         };
-        if let Err(error) = self.check_rate(SESSION_RATE_SCOPE, now_ms) {
-            return Some(Err(error));
-        }
         match auth_result {
             Ok(context) => {
-                if let Err(error) = self.clear_rate(SESSION_RATE_SCOPE) {
+                if let Err(error) = self.check_and_clear_session_rate(now_ms) {
                     return Some(Err(error));
                 }
                 Some(Ok(context))
             }
             Err(AuthError::Unauthenticated | AuthError::Secret(_)) => {
+                if let Err(error) = self.check_rate(SESSION_RATE_SCOPE, now_ms) {
+                    return Some(Err(error));
+                }
                 if let Err(error) = self.record_failure(SESSION_RATE_SCOPE, now_ms) {
                     return Some(Err(error));
                 }
                 Some(Err(HttpAuthError::Unauthenticated))
             }
-            Err(error) => Some(Err(HttpAuthError::Auth(error))),
+            Err(error) => {
+                if let Err(rate_error) = self.check_rate(SESSION_RATE_SCOPE, now_ms) {
+                    return Some(Err(rate_error));
+                }
+                Some(Err(HttpAuthError::Auth(error)))
+            }
         }
     }
 
@@ -187,10 +192,6 @@ impl HttpAuth {
         context: &SessionContext,
         wall_clock_ms: u64,
     ) -> Option<Result<(), HttpAuthError>> {
-        let now_ms = match self.now_ms(wall_clock_ms) {
-            Ok(value) => value,
-            Err(error) => return Some(Err(error)),
-        };
         let cookie = match cookie_value(headers, self.csrf_cookie_name()) {
             Ok(Some(value)) => value,
             Ok(None) => return Some(Err(HttpAuthError::CsrfRejected)),
@@ -209,7 +210,7 @@ impl HttpAuth {
         }
         match self
             .store
-            .verify_csrf_cached_or_none(context.session_id(), header_value, now_ms)
+            .verify_csrf_cached_or_none(context.session_id(), header_value, wall_clock_ms)
         {
             Ok(Some(Ok(()))) => Some(Ok(())),
             Ok(Some(Err(AuthError::CsrfMismatch | AuthError::Unauthenticated | AuthError::Secret(_)))) => {
@@ -447,6 +448,26 @@ impl HttpAuth {
             SECURE_CSRF_COOKIE
         } else {
             INSECURE_CSRF_COOKIE
+        }
+    }
+
+    fn check_and_clear_session_rate(&self, now_ms: u64) -> Result<(), HttpAuthError> {
+        static SESSION_SUBJECT: OnceLock<Option<[u8; 32]>> = OnceLock::new();
+        let subject = match SESSION_SUBJECT
+            .get_or_init(|| rate_subject_digest(SESSION_RATE_SCOPE, RATE_SUBJECT).ok())
+        {
+            Some(subject) => *subject,
+            None => rate_subject_digest(SESSION_RATE_SCOPE, RATE_SUBJECT)?,
+        };
+        let mut limiter = self.lock_limiter()?;
+        match limiter.check(SESSION_RATE_SCOPE, subject, now_ms)? {
+            RateDecision::Allowed { .. } => {
+                let _cleared = limiter.clear(SESSION_RATE_SCOPE, subject)?;
+                Ok(())
+            }
+            RateDecision::Blocked { retry_after_ms } => {
+                Err(HttpAuthError::RateLimited { retry_after_ms })
+            }
         }
     }
 

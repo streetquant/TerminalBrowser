@@ -26,10 +26,11 @@ TimeoutStartSec=30s
 TimeoutStopSec=20s
 KillMode=control-group
 TasksMax=4096
+MemoryLow=1G
 MemoryHigh=2G
 MemoryMax=4G
-CPUWeight=200
-IOWeight=200
+CPUWeight=1000
+IOWeight=1000
 StandardOutput=journal
 StandardError=journal
 

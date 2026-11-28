@@ -91,6 +91,8 @@ pub const MAX_HTTP_REQUEST_BYTES: usize = MAX_TERMINAL_INPUT_BYTES + 1_024;
 const AUTH_FENCE_ADVANCE_INTERVAL: Duration = Duration::from_secs(60);
 const REFRESH_ACTIVE_WINDOW_MS: u64 = 15_000;
 const REFRESH_IDLE_INTERVAL: Duration = Duration::from_secs(5);
+const MIN_INTERACTIVE_TMUX_TIMEOUT: Duration = Duration::from_secs(8);
+const TMUX_TIMEOUT_GRACE_MS: u64 = 10_000;
 
 const FRONTEND_CSS_PATH: &str = "/_termdeck/assets/v9/app.css";
 const FRONTEND_JS_PATH: &str = "/_termdeck/assets/v9/app.js";
@@ -731,10 +733,29 @@ impl RecoveryContextRefresh {
 impl RefreshEngine {
     async fn refresh(&self) -> Result<(), ServerError> {
         let _guard = self.refresh_lock.lock().await;
+        let now_ms = unix_ms();
         let (inventory, tmux_warning) =
             match load_tmux_inventory(&self.tmux_executable, self.tmux_timeout).await {
-                Ok(value) => (value, None),
-                Err(error) => (TmuxInventory::unavailable(), Some(error.to_string())),
+                Ok(value) => {
+                    self.cache.record_inventory(value.clone(), now_ms);
+                    (value, None)
+                }
+                Err(ServerError::TmuxTimeout) => {
+                    if let Some(previous) =
+                        self.cache.recent_inventory(now_ms, TMUX_TIMEOUT_GRACE_MS)
+                    {
+                        (previous, None)
+                    } else {
+                        (
+                            TmuxInventory::unavailable(),
+                            Some(ServerError::TmuxTimeout.to_string()),
+                        )
+                    }
+                }
+                Err(error) => {
+                    self.cache.clear_inventory();
+                    (TmuxInventory::unavailable(), Some(error.to_string()))
+                }
             };
         let generated_at = unix_ms();
         let mirror = Arc::clone(&self.mirror);
@@ -817,6 +838,7 @@ struct SnapshotCache {
 struct CacheInner {
     current: Option<Arc<RenderedSnapshot>>,
     last_error: Option<CacheFailure>,
+    last_inventory: Option<(TmuxInventory, u64)>,
 }
 
 struct CacheFailure {
@@ -860,6 +882,24 @@ impl SnapshotCache {
             .map_err(|_| ServerError::CacheLockPoisoned)?;
         guard.last_error = None;
         Ok(())
+    }
+
+    fn record_inventory(&self, inventory: TmuxInventory, at_unix_ms: u64) {
+        if let Ok(mut guard) = self.inner.write() {
+            guard.last_inventory = Some((inventory, at_unix_ms));
+        }
+    }
+
+    fn recent_inventory(&self, now_unix_ms: u64, max_age_ms: u64) -> Option<TmuxInventory> {
+        let guard = self.inner.read().ok()?;
+        let (inventory, at_unix_ms) = guard.last_inventory.as_ref()?;
+        (now_unix_ms.saturating_sub(*at_unix_ms) <= max_age_ms).then(|| inventory.clone())
+    }
+
+    fn clear_inventory(&self) {
+        if let Ok(mut guard) = self.inner.write() {
+            guard.last_inventory = None;
+        }
     }
 
     fn current_signature(&self) -> Option<(u64, Option<String>)> {
@@ -1027,16 +1067,42 @@ pub fn run_from_env() -> Result<(), ServerError> {
         }
         ConfigAction::CreateInvitation(config) => create_pairing_invitation(config),
         ConfigAction::Run(config) => {
+            pin_server_memory();
             let workers = std::thread::available_parallelism()
                 .map(|count| count.get().clamp(2, 4))
                 .unwrap_or(3);
             let runtime = tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(workers)
                 .max_blocking_threads(32)
+                .thread_stack_size(2 * 1024 * 1024)
                 .enable_all()
                 .build()?;
             runtime.block_on(serve(config))
         }
+    }
+}
+
+fn pin_server_memory() {
+    let _ = (
+        app_css_asset(),
+        app_js_asset(),
+        client_files_asset(),
+        accounts_asset(),
+        workspace_ui_asset(),
+        window_home_asset(),
+        codex_palette_asset(),
+        terminal_copy_asset(),
+        terminal_scroll_asset(),
+        terminal_session_asset(),
+        terminal_css_asset(),
+        terminal_js_asset(),
+    );
+    #[cfg(target_os = "linux")]
+    {
+        use rustix::mm::{MlockAllFlags, mlockall};
+        // Pin resident and faulted server pages within RLIMIT_MEMLOCK without
+        // MCL_FUTURE so later blocking-thread stacks never fail with ENOMEM.
+        let _ = mlockall(MlockAllFlags::CURRENT | MlockAllFlags::ONFAULT);
     }
 }
 
@@ -1102,7 +1168,7 @@ pub async fn serve(config: ServerConfig) -> Result<(), ServerError> {
         Some(Arc::new(TerminalService::new(
             config.owner_id.clone(),
             config.tmux_executable.clone(),
-            config.tmux_timeout,
+            config.tmux_timeout.max(MIN_INTERACTIVE_TMUX_TIMEOUT),
         )?.with_output_journal(config.database_path.parent().ok_or_else(|| std::io::Error::other("database parent missing"))?.join("durability"))))
     } else {
         None
@@ -1130,6 +1196,7 @@ pub async fn serve(config: ServerConfig) -> Result<(), ServerError> {
         activity: activity.clone(),
     };
     engine.refresh().await?;
+    pin_server_memory();
     let fence_auth = auth.clone();
     let state = AppState {
         cache,

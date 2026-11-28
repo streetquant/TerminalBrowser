@@ -224,10 +224,14 @@ def maintain_recorders(store, backend, root, recorders, *, recorder_launcher=Non
     backend._recorder_attempts = attempts
     geometry_cache = getattr(backend, "_recorder_geometry", {})
     backend._recorder_geometry = geometry_cache
+    owner_cache = getattr(backend, "_verified_pipe_owners", {})
+    backend._verified_pipe_owners = owner_cache
     eligible = {record.id for record in records if record.tmux_name in panes}
     for identity in set(recorders) - eligible:
         recorders.pop(identity)
-    deadline = time.monotonic() + 3
+        owner_cache.pop(identity, None)
+    now_mono = time.monotonic()
+    deadline = now_mono + 3
     started = 0
     for record in records:
         fields = panes.get(record.tmux_name)
@@ -248,8 +252,27 @@ def maintain_recorders(store, backend, root, recorders, *, recorder_launcher=Non
                     server_pid=server_pid, server_start=server_start)).encode())
                 geometry_cache[record.id] = geometry_key
         if piped == "1":
-            owner = pipe_owner(root, record.id, pane_id, server_pid, server_start)
-            if owner is not None:
+            cached = owner_cache.get(record.id)
+            owner_ok = False
+            if cached is not None:
+                c_pane_id, c_srv_pid, c_srv_start, c_owner_pid, c_owner_start, c_at = cached
+                if (
+                    (c_pane_id, c_srv_pid, c_srv_start) == (pane_id, server_pid, server_start)
+                    and (now_mono - c_at) < 15.0
+                ):
+                    ident = _parse_stat(c_owner_pid)
+                    if ident is not None and ident["starttime"] == c_owner_start and ident["ppid"] == server_pid:
+                        owner_ok = True
+            if not owner_ok:
+                owner = pipe_owner(root, record.id, pane_id, server_pid, server_start)
+                if owner is not None:
+                    owner_cache[record.id] = (
+                        pane_id, server_pid, server_start, owner["pid"], owner["starttime"], now_mono
+                    )
+                    owner_ok = True
+                else:
+                    owner_cache.pop(record.id, None)
+            if owner_ok:
                 publish_pane()
                 recorders[record.id] = (observer, None, pid)
             elif record.id in recorders and time.monotonic() - attempts.get(record.id, -60) < 10:
@@ -321,7 +344,8 @@ def install(source: Path, managed_root: Path, state_root: Path, unit_dir: Path,
     unit = unit.replace(b"WantedBy=termdeck-web-backend.service\n", b"WantedBy=default.target\n")
     unit = unit.replace(b"Restart=on-failure\nRestartSec=5\nTimeoutStopSec=15\n",
                         b"Restart=always\nRestartSec=5\nTimeoutStopSec=30\n"
-                        b"WatchdogSec=90s\nNotifyAccess=main\nTimeoutAbortSec=10s\nLimitCORE=0\n")
+                        b"WatchdogSec=90s\nNotifyAccess=main\nTimeoutAbortSec=10s\nLimitCORE=0\n"
+                        b"CPUWeight=50\nIOWeight=50\n")
     command = next(line for line in unit.splitlines() if line.startswith(b"ExecStart="))
     launch_argument = os.fsencode(bundle / "launch.py") + b'"'
     command = command[:command.index(launch_argument) + len(launch_argument)]
@@ -377,7 +401,7 @@ def main(argv=None) -> int:
     with closing(SessionStore(args.db, provision_auth_scopes=False)) as store:
         backend = TmuxBackend(pane_cache_ttl=0.85)
         from .session_durability import save_screens, backup_registry
-        next_screen = next_backup = 0.0
+        next_screen = next_backup = next_recorder_pass = 0.0
         recorders = {}
         while True:
             backend.invalidate_cache()
@@ -407,12 +431,14 @@ def main(argv=None) -> int:
                         next_screen = now + period
                     else:
                         next_backup = now + period
-            try:
-                maintain_recorders(store, backend, args.db.parent / "durability", recorders, records=records)
-                save_recovery_metadata(store, backend, args.db.parent / "durability", records=records)
-            except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
-                result["failed"] += 1
-                print(json.dumps({"action": "record-output", "failed": True, "error_type": type(exc).__name__}), flush=True)
+            if args.once or now >= next_recorder_pass:
+                next_recorder_pass = now + 3.0
+                try:
+                    maintain_recorders(store, backend, args.db.parent / "durability", recorders, records=records)
+                    save_recovery_metadata(store, backend, args.db.parent / "durability", records=records)
+                except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
+                    result["failed"] += 1
+                    print(json.dumps({"action": "record-output", "failed": True, "error_type": type(exc).__name__}), flush=True)
             _notify_watchdog()
             if args.once or result["updated"] or result["failed"]:
                 print(json.dumps({"action": "save-directories", **result}), flush=True)

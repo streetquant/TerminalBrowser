@@ -101,6 +101,9 @@ def test_first_server_start_is_wrapped_in_a_delegated_user_scope():
     ]
     assert "--unit=t1000-tmux-server-123-abc.scope" in wrapped
     assert "--property=Delegate=yes" in wrapped
+    assert "--property=MemoryLow=16G" in wrapped
+    assert "--property=CPUWeight=1000" in wrapped
+    assert "--property=IOWeight=1000" in wrapped
     assert wrapped[-len(command) :] == command
 
 

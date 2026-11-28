@@ -540,6 +540,8 @@ pub struct AuthStore {
     read_connection: Mutex<Connection>,
     #[cfg(target_os = "linux")]
     session_cache: Mutex<Option<SessionCache>>,
+    #[cfg(target_os = "linux")]
+    fast_snapshot: std::sync::RwLock<Option<Arc<SessionSnapshot>>>,
     in_process_fence_writes: AtomicUsize,
     /// Process-local high-water mark of every observed time.
     ///
@@ -671,10 +673,14 @@ impl AuthStore {
             read_connection: Mutex::new(read_connection),
             #[cfg(target_os = "linux")]
             session_cache,
+            #[cfg(target_os = "linux")]
+            fast_snapshot: std::sync::RwLock::new(None),
             in_process_fence_writes: AtomicUsize::new(0),
             observed_fence_ms: AtomicU64::new(0),
         };
         let _observed_at_ms = store.observe_time(created_at_ms)?;
+        #[cfg(target_os = "linux")]
+        store.warm_session_snapshot();
         Ok(store)
     }
 
@@ -720,6 +726,7 @@ impl AuthStore {
     pub fn advance_time_fence(&self, candidate_ms: u64) -> Result<u64, AuthError> {
         validate_timestamp(candidate_ms)?;
         let mut connection = self.lock_connection()?;
+        let _guard = FenceWriteGuard::enter(&self.in_process_fence_writes);
         #[cfg(target_os = "linux")]
         let preserve_snapshot = {
             let mut cache = self
@@ -737,13 +744,13 @@ impl AuthStore {
                         .is_some_and(|(saved, _)| *saved == generation);
                 if !clean {
                     cache.snapshot = None;
+                    self.set_fast_snapshot(None);
                 }
                 clean
             } else {
                 false
             }
         };
-        let _guard = FenceWriteGuard::enter(&self.in_process_fence_writes);
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let observed_at_ms = self.observe_time_in_transaction(&transaction, candidate_ms)?;
         transaction.commit()?;
@@ -757,18 +764,25 @@ impl AuthStore {
                 if cache.has_no_sidecars() && cache.drain_changes().is_some() {
                     if let Ok(new_generation) = cache.generation(&self.database_path) {
                         if let Some((_, previous)) = cache.snapshot.take() {
-                            cache.snapshot = Some((
-                                new_generation,
-                                Arc::new(previous.with_advanced_fence(observed_at_ms)),
-                            ));
+                            let updated = Arc::new(previous.with_advanced_fence(observed_at_ms));
+                            cache.snapshot = Some((new_generation, Arc::clone(&updated)));
+                            self.set_fast_snapshot(Some(updated));
                         }
                     } else {
                         cache.snapshot = None;
+                        self.set_fast_snapshot(None);
                     }
                 } else {
                     cache.snapshot = None;
+                    self.set_fast_snapshot(None);
                 }
             }
+        }
+        drop(_guard);
+        drop(connection);
+        #[cfg(target_os = "linux")]
+        if !preserve_snapshot {
+            self.warm_session_snapshot();
         }
         Ok(observed_at_ms)
     }
@@ -801,6 +815,19 @@ impl AuthStore {
     }
 
     #[cfg(target_os = "linux")]
+    fn set_fast_snapshot(&self, snapshot: Option<Arc<SessionSnapshot>>) {
+        if let Ok(mut guard) = self.fast_snapshot.write() {
+            *guard = snapshot;
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn warm_session_snapshot(&self) {
+        let candidate_ms = self.observed_fence_ms.load(Ordering::Acquire).max(1);
+        let _ = self.with_session_snapshot_mode(candidate_ms, true, |_, _| ());
+    }
+
+    #[cfg(target_os = "linux")]
     fn with_session_snapshot<T>(
         &self,
         candidate_ms: u64,
@@ -817,55 +844,120 @@ impl AuthStore {
         lookup: impl FnOnce(&SessionSnapshot, u64) -> T,
     ) -> Result<Option<T>, AuthError> {
         validate_timestamp(candidate_ms)?;
-        let mut cache = self
-            .session_cache
-            .lock()
-            .map_err(|_| AuthError::LockPoisoned)?;
-        let Some(cache) = cache.as_mut() else {
-            return Ok(None);
-        };
-        if self.in_process_fence_writes.load(Ordering::Acquire) > 0 {
-            return Ok(cache.snapshot.as_ref().map(|(_, snapshot)| {
-                lookup(
-                    snapshot,
-                    self.observe_read_time(snapshot.stored_fence_ms, candidate_ms),
-                )
+        if !allow_sqlite_reload {
+            if self.in_process_fence_writes.load(Ordering::Acquire) > 0 {
+                let snapshot = self
+                    .fast_snapshot
+                    .read()
+                    .map_err(|_| AuthError::LockPoisoned)?
+                    .clone();
+                return Ok(snapshot.map(|snapshot| {
+                    let now_ms = self.observe_read_time(snapshot.stored_fence_ms, candidate_ms);
+                    lookup(&snapshot, now_ms)
+                }));
+            }
+            let mut guard = self
+                .session_cache
+                .lock()
+                .map_err(|_| AuthError::LockPoisoned)?;
+            let Some(cache) = guard.as_mut() else {
+                return Ok(None);
+            };
+            if self.in_process_fence_writes.load(Ordering::Acquire) > 0 {
+                let snapshot = cache.snapshot.as_ref().map(|(_, s)| Arc::clone(s));
+                drop(guard);
+                return Ok(snapshot.map(|snapshot| {
+                    let now_ms = self.observe_read_time(snapshot.stored_fence_ms, candidate_ms);
+                    lookup(&snapshot, now_ms)
+                }));
+            }
+            if cache.drain_changes() != Some(false) {
+                cache.snapshot = None;
+                self.set_fast_snapshot(None);
+                return Ok(None);
+            }
+            let snapshot = cache.snapshot.as_ref().map(|(_, s)| Arc::clone(s));
+            drop(guard);
+            return Ok(snapshot.map(|snapshot| {
+                let now_ms = self.observe_read_time(snapshot.stored_fence_ms, candidate_ms);
+                lookup(&snapshot, now_ms)
             }));
         }
-        let generation = cache.generation(&self.database_path)?;
-        let changed = cache.drain_changes();
-        if changed != Some(false)
-            || cache
-                .snapshot
-                .as_ref()
-                .is_some_and(|(saved, _)| *saved != generation)
-        {
-            cache.snapshot = None;
-        }
-        if changed.is_none() {
-            return Ok(None);
-        }
-        if cache.snapshot.is_none() {
-            if !allow_sqlite_reload || !cache.has_no_sidecars() {
+
+        let cached_or_generation = {
+            let mut guard = self
+                .session_cache
+                .lock()
+                .map_err(|_| AuthError::LockPoisoned)?;
+            let Some(cache) = guard.as_mut() else {
                 return Ok(None);
+            };
+            if self.in_process_fence_writes.load(Ordering::Acquire) > 0 {
+                return Ok(cache.snapshot.as_ref().map(|(_, snapshot)| {
+                    lookup(
+                        snapshot,
+                        self.observe_read_time(snapshot.stored_fence_ms, candidate_ms),
+                    )
+                }));
             }
-            let snapshot = SessionSnapshot::load(&mut *self.lock_read_connection()?, self.limits)?;
-            // A concurrent commit can land while the SQLite read transaction is
-            // being released. Publish the snapshot only across a stable generation.
-            if cache.generation(&self.database_path)? != generation
-                || !cache.has_no_sidecars()
-                || cache.drain_changes() != Some(false)
+            let generation = cache.generation(&self.database_path)?;
+            let changed = cache.drain_changes();
+            if changed != Some(false)
+                || cache
+                    .snapshot
+                    .as_ref()
+                    .is_some_and(|(saved, _)| *saved != generation)
             {
+                cache.snapshot = None;
+                self.set_fast_snapshot(None);
+            }
+            if changed.is_none() {
                 return Ok(None);
             }
-            cache.snapshot = snapshot.map(|snapshot| (generation, Arc::new(snapshot)));
-        }
-        Ok(cache.snapshot.as_ref().map(|(_, snapshot)| {
-            lookup(
-                snapshot,
-                self.observe_read_time(snapshot.stored_fence_ms, candidate_ms),
-            )
-        }))
+            if let Some((_, snapshot)) = cache.snapshot.as_ref() {
+                Ok(Arc::clone(snapshot))
+            } else {
+                if !cache.has_no_sidecars() {
+                    return Ok(None);
+                }
+                Err(generation)
+            }
+        };
+        let snapshot = match cached_or_generation {
+            Ok(snapshot) => snapshot,
+            Err(generation) => {
+                let loaded =
+                    SessionSnapshot::load(&mut *self.lock_read_connection()?, self.limits)?;
+                let Some(loaded) = loaded.map(Arc::new) else {
+                    return Ok(None);
+                };
+                let mut guard = self
+                    .session_cache
+                    .lock()
+                    .map_err(|_| AuthError::LockPoisoned)?;
+                let Some(cache) = guard.as_mut() else {
+                    return Ok(None);
+                };
+                // A concurrent commit can land while the SQLite read transaction is
+                // being released. Publish the snapshot only across a stable generation.
+                if self.in_process_fence_writes.load(Ordering::Acquire) > 0
+                    || cache.generation(&self.database_path)? != generation
+                    || !cache.has_no_sidecars()
+                    || cache.drain_changes() != Some(false)
+                {
+                    cache.snapshot = None;
+                    self.set_fast_snapshot(None);
+                    return Ok(None);
+                }
+                cache.snapshot = Some((generation, Arc::clone(&loaded)));
+                self.set_fast_snapshot(Some(Arc::clone(&loaded)));
+                loaded
+            }
+        };
+        Ok(Some(lookup(
+            &snapshot,
+            self.observe_read_time(snapshot.stored_fence_ms, candidate_ms),
+        )))
     }
 
     /// Observe the effective time on the write path and persist the advanced fence.
@@ -1023,6 +1115,9 @@ impl AuthStore {
             "device-and-session-created",
         )?;
         transaction.commit()?;
+        drop(connection);
+        #[cfg(target_os = "linux")]
+        self.warm_session_snapshot();
         Ok(AuthenticatedSession {
             session_id,
             device_id,
@@ -1089,6 +1184,9 @@ impl AuthStore {
             "device-and-session-created",
         )?;
         transaction.commit()?;
+        drop(connection);
+        #[cfg(target_os = "linux")]
+        self.warm_session_snapshot();
         Ok(AuthenticatedSession {
             session_id,
             device_id,
@@ -1318,6 +1416,9 @@ impl AuthStore {
             "old-session-revoked",
         )?;
         transaction.commit()?;
+        drop(connection);
+        #[cfg(target_os = "linux")]
+        self.warm_session_snapshot();
         Ok(AuthenticatedSession {
             session_id: new_session_id,
             device_id,
@@ -1362,6 +1463,11 @@ impl AuthStore {
             )?;
         }
         transaction.commit()?;
+        drop(connection);
+        #[cfg(target_os = "linux")]
+        if changed == 1 {
+            self.warm_session_snapshot();
+        }
         Ok(changed == 1)
     }
 
@@ -1395,6 +1501,11 @@ impl AuthStore {
             )?;
         }
         transaction.commit()?;
+        drop(connection);
+        #[cfg(target_os = "linux")]
+        if changed == 1 {
+            self.warm_session_snapshot();
+        }
         Ok(changed == 1)
     }
 
@@ -3937,6 +4048,60 @@ mod tests {
     fn identifier_parsers_reject_corrupt_database_values() {
         assert!(AuthSessionId::from_database("bad".to_owned()).is_err());
         assert!(AuthenticatedDeviceId::from_database("bad".to_owned()).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn fast_cached_auth_serves_warm_snapshot_across_mutations_and_fence_advances() {
+        let directory = TestDirectory::new("warm-fast-cache");
+        let value = store(&directory);
+        let initial = value
+            .authenticate_with_fence_cached_or_none("td_ses_invalid", 10)
+            .unwrap_or_else(|error| panic!("initial fast auth: {error}"));
+        assert!(matches!(initial, Some((10, Err(AuthError::Unauthenticated)))));
+
+        let invitation = value
+            .create_invitation("Workstation", 11, 1_000)
+            .unwrap_or_else(|error| panic!("create invitation: {error}"));
+        let session = value
+            .redeem_invitation(invitation.secret().expose_secret(), 12, 1_000)
+            .unwrap_or_else(|error| panic!("redeem invitation: {error}"));
+        let secret = session.session_secret().expose_secret().to_owned();
+        let csrf = session.csrf_secret().expose_secret().to_owned();
+
+        let cached = value
+            .authenticate_with_fence_cached_or_none(&secret, 15)
+            .unwrap_or_else(|error| panic!("fast auth after redeem: {error}"));
+        let Some((15, Ok(context))) = cached else {
+            panic!("expected warm cached session context after redeem");
+        };
+        assert!(matches!(
+            value
+                .verify_csrf_cached_or_none(context.session_id(), &csrf, 15)
+                .unwrap_or_else(|error| panic!("fast csrf: {error}")),
+            Some(Ok(()))
+        ));
+
+        let _ = value
+            .advance_time_fence(50)
+            .unwrap_or_else(|error| panic!("advance fence: {error}"));
+        assert!(matches!(
+            value
+                .require_context_cached_or_none(&context, 55)
+                .unwrap_or_else(|error| panic!("fast require_context: {error}")),
+            Some(Ok(()))
+        ));
+
+        let revoked = value
+            .revoke_session(context.session_id(), 60)
+            .unwrap_or_else(|error| panic!("revoke session: {error}"));
+        assert!(revoked);
+        assert!(matches!(
+            value
+                .require_context_cached_or_none(&context, 61)
+                .unwrap_or_else(|error| panic!("fast require_context after revoke: {error}")),
+            Some(Err(AuthError::Unauthenticated))
+        ));
     }
 
     fn journal_path(database_path: &Path) -> PathBuf {

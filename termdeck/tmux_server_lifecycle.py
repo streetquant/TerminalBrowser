@@ -111,6 +111,9 @@ def scoped_tmux_server_command(
         "--collect",
         f"--unit={unit}",
         "--property=Delegate=yes",
+        "--property=MemoryLow=16G",
+        "--property=CPUWeight=1000",
+        "--property=IOWeight=1000",
         *argv,
     ]
 
