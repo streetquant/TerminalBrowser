@@ -744,7 +744,7 @@ def build_start_command(
             "--t1000",
             str(paths["stable_launcher"]),
             "--tmux-timeout-ms",
-            "1500",
+            "4500",
             "--tab-action-timeout-ms",
             "120000",
         )

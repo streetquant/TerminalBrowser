@@ -15,7 +15,7 @@ use tokio::sync::oneshot;
 const MAGIC: &[u8] = b"T1000J1\n";
 const MAX_RECORD: usize = 8 * 1024 * 1024 + 4;
 const NOFOLLOW: i32 = 0x20000;
-const MAX_JOURNAL_QUEUE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_JOURNAL_QUEUE_BYTES: usize = 16 * 1024 * 1024;
 const COALESCE_WINDOW: Duration = Duration::from_millis(50);
 const MAX_COALESCE_BATCH_BYTES: usize = 256 * 1024;
 const FINISH_TIMEOUT: Duration = Duration::from_secs(2);
@@ -324,7 +324,7 @@ impl AsyncJournal {
         let previous = self.queued_bytes.fetch_add(cost, Ordering::AcqRel);
         if previous.saturating_add(cost) > MAX_JOURNAL_QUEUE_BYTES {
             self.queued_bytes.fetch_sub(cost, Ordering::AcqRel);
-            let message = String::from("terminal recording queue exceeded 4 MiB");
+            let message = String::from("terminal recording queue exceeded 16 MiB");
             record_journal_failure(&self.failed, &message);
             return Err(invalid(&message));
         }

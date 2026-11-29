@@ -191,7 +191,7 @@ def backup_registry(store, root: Path) -> Path:
         fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
         os.close(fd)
         try:
-            deadline = time.monotonic() + 5
+            deadline = time.monotonic() + 25
             def progress(*_):
                 if time.monotonic() >= deadline:
                     raise TimeoutError("registry backup deadline exceeded")

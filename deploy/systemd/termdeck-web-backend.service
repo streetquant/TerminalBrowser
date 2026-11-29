@@ -32,8 +32,8 @@ MemoryLow=1G
 MemoryHigh=2G
 MemoryMax=4G
 MemorySwapMax=0
-CPUWeight=1000
-IOWeight=1000
+CPUWeight=10000
+IOWeight=10000
 StandardOutput=journal
 StandardError=journal
 

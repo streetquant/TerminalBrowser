@@ -28,7 +28,7 @@ async fn pipe_sink_alive(root: PathBuf, journal_id: String) -> bool {
         .await
         .unwrap_or(false)
 }
-const WEBSOCKET_SEND_TIMEOUT: Duration = Duration::from_secs(5);
+const WEBSOCKET_SEND_TIMEOUT: Duration = Duration::from_secs(15);
 const REVOKED_CLOSE_TIMEOUT: Duration = Duration::from_millis(250);
 const MAX_CLIENT_TEXT_BYTES: usize = 4 * 1024;
 const MAX_CONTROL_COMMAND_BYTES: usize = 256 * 1024;
@@ -391,46 +391,10 @@ async fn run_terminal_socket_inner(
     session_check.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
     loop {
+        // Prioritize client keystrokes/control frames ahead of pane output
+        // bursts so typing stays instant even under heavy terminal output.
         tokio::select! {
-            notification = control.notification() => {
-                let Some(notification) = notification else {
-                    return Err(StreamError::ControlClosed);
-                };
-                match notification {
-                    ControlNotification::Output(output) => {
-                        let output = control.coalesce_output(output);
-                        if let Some(active_journal) = journal.as_ref() {
-                            active_journal
-                                .enqueue(&output, None)
-                                .map_err(StreamError::Recording)?;
-                        }
-                        require_stream_session(&auth, &context).await?;
-                        send_sink_message_authed(
-                            &mut sender,
-                            Message::Binary(output.into()),
-                            &auth,
-                            &context,
-                        )
-                        .await?;
-                    }
-                    ControlNotification::ReplayBarrier(_) => {}
-                    ControlNotification::LayoutChanged => {
-                        let observed = control.current_geometry().await?;
-                        if observed != geometry {
-                            geometry = send_sink_resync(
-                                &mut sender,
-                                &mut control,
-                                &control_view,
-                                viewport_geometry,
-                                journal.as_ref(),
-                                &auth,
-                                &context,
-                            )
-                            .await?;
-                        }
-                    }
-                }
-            }
+            biased;
             message = async {
                 if let Some(buffered) = pending_client_messages.pop_front() {
                     Some(buffered)
@@ -665,6 +629,45 @@ async fn run_terminal_socket_inner(
                     }
                     Message::Pong(_) => {}
                     Message::Close(_) => break,
+                }
+            }
+            notification = control.notification() => {
+                let Some(notification) = notification else {
+                    return Err(StreamError::ControlClosed);
+                };
+                match notification {
+                    ControlNotification::Output(output) => {
+                        let output = control.coalesce_output(output);
+                        if let Some(active_journal) = journal.as_ref() {
+                            active_journal
+                                .enqueue(&output, None)
+                                .map_err(StreamError::Recording)?;
+                        }
+                        require_stream_session(&auth, &context).await?;
+                        send_sink_message_authed(
+                            &mut sender,
+                            Message::Binary(output.into()),
+                            &auth,
+                            &context,
+                        )
+                        .await?;
+                    }
+                    ControlNotification::ReplayBarrier(_) => {}
+                    ControlNotification::LayoutChanged => {
+                        let observed = control.current_geometry().await?;
+                        if observed != geometry {
+                            geometry = send_sink_resync(
+                                &mut sender,
+                                &mut control,
+                                &control_view,
+                                viewport_geometry,
+                                journal.as_ref(),
+                                &auth,
+                                &context,
+                            )
+                            .await?;
+                        }
+                    }
                 }
             }
             _ = heartbeat.tick() => {
@@ -1513,7 +1516,10 @@ async fn control_actor(context: ControlActorContext) -> Result<(), StreamError> 
     let mut greeting_pending = true;
     let mut ready_tx = Some(ready_tx);
     let result = loop {
+        // Prioritize shutdown and interactive tmux commands (keystrokes/resize)
+        // ahead of draining noisy `%output` floods so typing never stalls.
         tokio::select! {
+            biased;
             _ = &mut shutdown_rx => break Ok(()),
             request = request_rx.recv() => {
                 let Some(request) = request else { break Ok(()); };
