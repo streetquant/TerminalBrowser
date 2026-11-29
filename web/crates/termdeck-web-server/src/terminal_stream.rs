@@ -21,7 +21,13 @@ use tokio::process::{Child, ChildStdin, ChildStdout};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{MissedTickBehavior, interval, timeout};
 
-const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
+const HELLO_TIMEOUT: Duration = Duration::from_secs(20);
+
+async fn pipe_sink_alive(root: PathBuf, journal_id: String) -> bool {
+    tokio::task::spawn_blocking(move || primary_pipe_sink_alive(&root, &journal_id))
+        .await
+        .unwrap_or(false)
+}
 const WEBSOCKET_SEND_TIMEOUT: Duration = Duration::from_secs(5);
 const REVOKED_CLOSE_TIMEOUT: Duration = Duration::from_millis(250);
 const MAX_CLIENT_TEXT_BYTES: usize = 4 * 1024;
@@ -334,7 +340,7 @@ async fn run_terminal_socket_inner(
     let root = terminal.output_journal_root.clone().ok_or_else(|| StreamError::Recording(std::io::Error::other("recording root unavailable")))?;
     // Skip redundant latest-view journal writes when warm-connected or when a
     // verified primary pipe-pane recorder is already capturing this pane.
-    let mut journal = if !is_warm && !primary_pipe_sink_alive(&root, &pane.journal_id) {
+    let mut journal = if !is_warm && !pipe_sink_alive(root.clone(), pane.journal_id.clone()).await {
         Some(AsyncJournal::spawn(root.clone(), pane.journal_id.clone()))
     } else {
         None
@@ -446,7 +452,7 @@ async fn run_terminal_socket_inner(
                         // controller, including when the browser's lease view
                         // is stale. authorize_input checks the current lease.
                         if kind == InputKind::Raw && (!control_view.mine || !writer_active) {
-                            if journal.is_none() && !primary_pipe_sink_alive(&root, &pane.journal_id) {
+                            if journal.is_none() && !pipe_sink_alive(root.clone(), pane.journal_id.clone()).await {
                                 journal = Some(AsyncJournal::spawn(root.clone(), pane.journal_id.clone()));
                             }
                             control_view = terminal
@@ -603,7 +609,7 @@ async fn run_terminal_socket_inner(
                             ClientEvent::Focus => {
                                 // The cached view can predate HTTP management or
                                 // another stream. Focus must check current ownership.
-                                if journal.is_none() && !primary_pipe_sink_alive(&root, &pane.journal_id) {
+                                if journal.is_none() && !pipe_sink_alive(root.clone(), pane.journal_id.clone()).await {
                                     journal = Some(AsyncJournal::spawn(root.clone(), pane.journal_id.clone()));
                                 }
                                 control_view = terminal.focus(pane.pane_id.as_str(), actor.as_str(), unix_ms()).await?;

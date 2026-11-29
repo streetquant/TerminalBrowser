@@ -337,7 +337,7 @@ impl TabActionService {
     ) -> Result<TabActionResult, TabActionError> {
         validate_identity(window_id)?;
         validate_text(window_title, 2_048, false).map_err(|_| TabActionError::InvalidIdentity)?;
-        validate_cwd(cwd)?;
+        validate_cwd_async(cwd).await?;
         if let Some(value) = name {
             validate_text(value, MAX_TAB_NAME_BYTES, false)
                 .map_err(|_| TabActionError::InvalidName)?;
@@ -485,6 +485,16 @@ fn validate_cwd(value: &str) -> Result<(), TabActionError> {
         return Err(TabActionError::InvalidCwd);
     }
     Ok(())
+}
+
+async fn validate_cwd_async(value: &str) -> Result<(), TabActionError> {
+    validate_text(value, MAX_TAB_CWD_BYTES, false).map_err(|_| TabActionError::InvalidCwd)?;
+    let path = PathBuf::from(value);
+    validate_absolute_path(&path, "working directory").map_err(|_| TabActionError::InvalidCwd)?;
+    let owned = value.to_owned();
+    tokio::task::spawn_blocking(move || validate_cwd(&owned))
+        .await
+        .map_err(|_| TabActionError::InvalidCwd)?
 }
 
 fn validate_identity(value: &str) -> Result<(), TabActionError> {

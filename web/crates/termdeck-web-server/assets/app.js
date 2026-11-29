@@ -834,17 +834,15 @@ window.T1000TabChrome = (container, { sidebar = false, selectPane, runAction, op
       const idx = panes.findIndex(item => item.id === activePaneId);
       if (idx < 0) return;
       const candidates = [];
-      for (let delta = 1; delta <= 3 && candidates.length < 6; delta += 1) {
-        for (const next of [idx + delta, idx - delta]) {
-          const pane = panes[next];
-          if (pane && pane.hasTerminal && (pane.status === "running" || pane.status === "paused")
-            && !terminalViews.has?.(pane.id)) {
-            candidates.push(pane.id);
-          }
+      for (const next of [idx + 1, idx - 1]) {
+        const pane = panes[next];
+        if (pane && pane.hasTerminal && (pane.status === "running" || pane.status === "paused")
+          && !terminalViews.has?.(pane.id)) {
+          candidates.push(pane.id);
         }
       }
-      candidates.slice(0, 6).forEach((id, order) => {
-        warmTimers.push(window.setTimeout(() => warmPane(id, false), 150 + order * 80));
+      candidates.slice(0, 2).forEach((id, order) => {
+        warmTimers.push(window.setTimeout(() => warmPane(id, false), 300 + order * 350));
       });
     }
     let refreshTimer = 0;

@@ -834,7 +834,7 @@ window.T1000TerminalSession = (() => {
         if (candidate === socket && !ready) {
           candidate.close(4001, "terminal hello timeout");
         }
-      }, 5000);
+      }, 15000);
     }
 
     function resizeViewport() {

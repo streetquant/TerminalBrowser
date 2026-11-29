@@ -557,11 +557,26 @@ def mirror_journals(root: Path, destination: Path):
     copied = skipped = total = 0
     if not source.exists():
         return dict(copied=0, skipped=0, bytes=0)
+    now_ns = time.time_ns()
     for tab in source.iterdir():
         if not _ID.fullmatch(tab.name):
             continue
         directory = journal_directory(root, tab.name)
         target = journal_directory(destination, tab.name)
+        # Every committed journal append updates `directory` mtime via _atomic() rename of .tdj.commit.
+        # For idle tabs untouched for >5s whose stamp matches the last completed mirror, skip the
+        # per-generation open/read/fstat walk completely.
+        stamp_path = target / ".mirror-dir-mtime"
+        try:
+            src_mtime_ns = directory.stat().st_mtime_ns
+            if src_mtime_ns < now_ns - 5_000_000_000:
+                with _open_read(stamp_path) as stamp_stream:
+                    prev_stamp = stamp_stream.read(64).decode("ascii", "ignore").strip()
+                if prev_stamp == str(src_mtime_ns):
+                    skipped += 1
+                    continue
+        except (FileNotFoundError, OSError):
+            src_mtime_ns = None
         entries = list(directory.iterdir())
         plain_names = {e.name for e in entries if _GENERATION.fullmatch(e.name)}
         for path in entries:
@@ -699,6 +714,12 @@ def mirror_journals(root: Path, destination: Path):
                             _atomic(target / name, encoded)
             except FileNotFoundError:
                 pass  # A newly started source generation will copy next time.
+        if src_mtime_ns is not None and src_mtime_ns < now_ns - 5_000_000_000:
+            try:
+                if directory.stat().st_mtime_ns == src_mtime_ns:
+                    _atomic(stamp_path, str(src_mtime_ns).encode("ascii"))
+            except OSError:
+                pass
     return dict(copied=copied, skipped=skipped, bytes=total)
 
 

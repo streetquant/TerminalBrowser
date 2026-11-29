@@ -1069,11 +1069,11 @@ pub fn run_from_env() -> Result<(), ServerError> {
         ConfigAction::Run(config) => {
             pin_server_memory();
             let workers = std::thread::available_parallelism()
-                .map(|count| count.get().clamp(2, 4))
-                .unwrap_or(3);
+                .map(|count| count.get().clamp(4, 8))
+                .unwrap_or(4);
             let runtime = tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(workers)
-                .max_blocking_threads(32)
+                .max_blocking_threads(128)
                 .thread_stack_size(2 * 1024 * 1024)
                 .enable_all()
                 .build()?;
@@ -1100,9 +1100,13 @@ fn pin_server_memory() {
     #[cfg(target_os = "linux")]
     {
         use rustix::mm::{MlockAllFlags, mlockall};
-        // Pin resident and faulted server pages within RLIMIT_MEMLOCK without
-        // MCL_FUTURE so later blocking-thread stacks never fail with ENOMEM.
-        let _ = mlockall(MlockAllFlags::CURRENT | MlockAllFlags::ONFAULT);
+        // Prefer pinning both current and future pages (with LimitMEMLOCK=infinity
+        // in the systemd unit) so neither server code nor active WS buffers can ever
+        // swap out under host pressure; fall back to CURRENT|ONFAULT if memlock is capped.
+        if mlockall(MlockAllFlags::CURRENT | MlockAllFlags::FUTURE | MlockAllFlags::ONFAULT).is_err()
+        {
+            let _ = mlockall(MlockAllFlags::CURRENT | MlockAllFlags::ONFAULT);
+        }
     }
 }
 
