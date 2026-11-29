@@ -1082,6 +1082,28 @@ pub fn run_from_env() -> Result<(), ServerError> {
     }
 }
 
+const MIN_MCL_FUTURE_MEMLOCK_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_memlock_allows_future(limits_text: &str) -> bool {
+    const PREFIX: &str = "Max locked memory";
+    for line in limits_text.lines() {
+        let Some(rest) = line.strip_prefix(PREFIX) else {
+            continue;
+        };
+        let Some(soft_limit) = rest.split_whitespace().next() else {
+            return false;
+        };
+        if soft_limit == "unlimited" {
+            return true;
+        }
+        return soft_limit
+            .parse::<u64>()
+            .is_ok_and(|bytes| bytes >= MIN_MCL_FUTURE_MEMLOCK_BYTES);
+    }
+    false
+}
+
 fn pin_server_memory() {
     let _ = (
         app_css_asset(),
@@ -1100,10 +1122,18 @@ fn pin_server_memory() {
     #[cfg(target_os = "linux")]
     {
         use rustix::mm::{MlockAllFlags, mlockall};
-        // Prefer pinning both current and future pages (with LimitMEMLOCK=infinity
-        // in the systemd unit) so neither server code nor active WS buffers can ever
-        // swap out under host pressure; fall back to CURRENT|ONFAULT if memlock is capped.
-        if mlockall(MlockAllFlags::CURRENT | MlockAllFlags::FUTURE | MlockAllFlags::ONFAULT).is_err()
+        // Only enable MCL_FUTURE when RLIMIT_MEMLOCK is unlimited or at least
+        // MemoryMax (4 GiB). When systemd user manager caps RLIMIT_MEMLOCK
+        // (e.g., 64 MiB), mlockall(CURRENT | FUTURE | ONFAULT) succeeds at
+        // startup while VmSize is small and then causes fatal ENOMEM aborts as
+        // soon as Tokio thread stacks and WS buffers cross the 64 MiB ceiling.
+        // Cgroup MemoryMin=1G + MemorySwapMax=0 still keeps working pages in RAM.
+        let allow_future = fs::read_to_string("/proc/self/limits")
+            .ok()
+            .is_some_and(|limits| parse_memlock_allows_future(&limits));
+        if !allow_future
+            || mlockall(MlockAllFlags::CURRENT | MlockAllFlags::FUTURE | MlockAllFlags::ONFAULT)
+                .is_err()
         {
             let _ = mlockall(MlockAllFlags::CURRENT | MlockAllFlags::ONFAULT);
         }
@@ -7183,5 +7213,30 @@ mod auth_integration_tests {
                 & 0o777;
             assert_eq!(mode, 0o700);
         }
+    }
+
+    #[test]
+    fn memlock_future_requires_sufficient_rlimit() {
+        let capped = "\
+Limit                     Soft Limit           Hard Limit           Units
+Max open files            1024                 8192                 files
+Max locked memory         67108864             67108864             bytes
+";
+        assert!(!super::parse_memlock_allows_future(capped));
+
+        let unlimited = "\
+Limit                     Soft Limit           Hard Limit           Units
+Max locked memory         unlimited            unlimited            bytes
+";
+        assert!(super::parse_memlock_allows_future(unlimited));
+
+        let exact_4g = "Max locked memory         4294967296           4294967296           bytes\n";
+        assert!(super::parse_memlock_allows_future(exact_4g));
+
+        let below_4g = "Max locked memory         4294967295           4294967295           bytes\n";
+        assert!(!super::parse_memlock_allows_future(below_4g));
+
+        assert!(!super::parse_memlock_allows_future(""));
+        assert!(!super::parse_memlock_allows_future("Max locked memory\n"));
     }
 }
