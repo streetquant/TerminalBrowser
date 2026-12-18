@@ -20,6 +20,11 @@ def check_management(page, *, origin, database, initial_id, created_id, output, 
         dialog.get_by_role("heading", name="Tab manager", exact=True).wait_for()
         dialog.locator("tbody tr").first.wait_for()
 
+    def active_tab_action(label):
+        manager()
+        dialog.get_by_text("Active tab actions", exact=True).click()
+        dialog.get_by_role("button", name=label, exact=True).click()
+
     def select(items):
         checked = dialog.locator('tbody input[type=checkbox]:checked')
         while checked.count():
@@ -244,12 +249,12 @@ def check_management(page, *, origin, database, initial_id, created_id, output, 
     # Window-scoped bulk hide has both cancel and confirm paths; reopen never
     # creates a replacement process.
     page.locator(f'[role=tab][data-pane-id="{initial_id}"]').click()
-    click_action(page, "Hide other tabs")
+    active_tab_action("Hide other tabs")
     page.locator(".management-confirm").get_by_role("button", name="Cancel", exact=True).click()
     if any(database_row(database, item)["visible"] != 1 for item in ids):
         raise AssertionError("cancelled bulk hide changed tabs")
     close()
-    click_action(page, "Hide other tabs")
+    active_tab_action("Hide other tabs")
     page.locator(".management-confirm").get_by_role("button", name="Confirm", exact=True).click()
     wait_until(lambda: database_row(database, created_id)["visible"] == 0, timeout=10, detail="hide other tabs")
     page.wait_for_function("() => document.querySelector('.management-notice')?.textContent === 'Changes saved.'")
@@ -262,7 +267,7 @@ def check_management(page, *, origin, database, initial_id, created_id, output, 
     page.wait_for_function("() => document.querySelectorAll('[role=tab]').length === 2")
     right_id = page.locator('[role=tab]').nth(1).get_attribute("data-pane-id")
     page.locator('[role=tab]').first.click()
-    click_action(page, "Hide tabs to the right")
+    active_tab_action("Hide tabs to the right")
     page.locator(".management-confirm").get_by_role("button", name="Confirm", exact=True).click()
     wait_until(lambda: database_row(database, right_id)["visible"] == 0, timeout=10, detail="hide right tabs")
     page.wait_for_function("() => document.querySelector('.management-notice')?.textContent === 'Changes saved.'")

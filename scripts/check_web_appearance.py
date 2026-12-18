@@ -66,7 +66,7 @@ def main():
         evidence_dir.mkdir(parents=True, exist_ok=True)
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(
-            executable_path="/usr/bin/brave", headless=False,
+            executable_path=os.environ.get("BROWSER_EXE", "/usr/bin/brave"), headless=not os.environ.get("DISPLAY"),
             args=["--no-sandbox", "--disable-dev-shm-usage"],
         )
         try:
@@ -95,7 +95,17 @@ def main():
             assert state(page)["blink"] is False
             menu_names = page.locator("#menu button").all_text_contents()
             assert menu_names.count("Settings · themes and fonts") == 1, menu_names
-            assert "Codex accounts" in menu_names and "Client files" in menu_names, menu_names
+            assert menu_names == [
+                "Settings · themes and fonts", "New window", "Rename window", "Kill window permanently…",
+                "Tab manager", "Move tab to window…", "Show/hide Tabs pane", "Search tabs",
+                "Hidden tabs", "Find in terminal", "Keyboard shortcuts",
+            ], menu_names
+            home_names = page.evaluate("""() => {
+                const header = document.createElement('header');
+                T1000Management.home(header);
+                return [...header.querySelectorAll('button')].map(button => button.textContent);
+            }""")
+            assert "Codex accounts" in home_names and "Client files" in home_names, home_names
             assert not any(name == "Terminal appearance" or name == "Settings" for name in menu_names), menu_names
             page.locator("#menu summary").focus()
             page.keyboard.press("Enter")

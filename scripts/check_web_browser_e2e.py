@@ -662,6 +662,26 @@ def main() -> None:
     console: list[dict[str, str]] = []
     page_errors: list[str] = []
     request_failures: list[str] = []
+    validated_refreshes = set()
+    window_url = f"{origin}/_termdeck/api/v1/windows/random"
+
+    def check_refresh(response):
+        request = response.request
+        if request.method != "GET" or request.url != window_url or response.status != 304:
+            return
+        etag = request.headers.get("if-none-match")
+        if not etag or response.headers.get("etag") != etag:
+            request_failures.append("Window refresh returned 304 without a matching ETag")
+            return
+        validated_refreshes.add(request)
+
+    def check_failure(request):
+        # Chromium can signal ERR_ABORTED after receiving a bodyless 304.
+        # Only accept the exact conditional read we already validated.
+        if request.failure == "net::ERR_ABORTED" and request in validated_refreshes:
+            return
+        request_failures.append(f"{request.method} {request.url} {request.failure}")
+
     timings: dict[str, float] = {}
     checks: dict[str, Any] = {}
     started_ns = time.monotonic_ns()
@@ -785,12 +805,8 @@ def main() -> None:
                 ),
             )
             page_one.on("pageerror", lambda error: page_errors.append(str(error)[:4000]))
-            page_one.on(
-                "requestfailed",
-                lambda request: request_failures.append(
-                    f"{request.method} {request.url} {request.failure}"
-                ),
-            )
+            page_one.on("response", check_refresh)
+            page_one.on("requestfailed", check_failure)
 
             navigation_ns = time.monotonic_ns()
             page_one.goto(f"{origin}/random", wait_until="domcontentloaded", timeout=15000)
@@ -1058,12 +1074,8 @@ def main() -> None:
                 ),
             )
             page_two.on("pageerror", lambda error: page_errors.append(str(error)[:4000]))
-            page_two.on(
-                "requestfailed",
-                lambda request: request_failures.append(
-                    f"{request.method} {request.url} {request.failure}"
-                ),
-            )
+            page_two.on("response", check_refresh)
+            page_two.on("requestfailed", check_failure)
             page_two.goto(f"{origin}/random/t/td-fixture", wait_until="domcontentloaded", timeout=15000)
             page_two.locator("#terminal-xterm .xterm").wait_for(state="visible", timeout=15000)
             wait_live(page_two)
@@ -1199,12 +1211,27 @@ def main() -> None:
                 raise RuntimeError(f"manager reopened after backdrop dismissal: {manager_dialog.locator('#management-title').inner_text()}")
             checks['manager_backdrop_dismissal'] = True
             page_one.locator('details.workspace-actions summary').click()
-            page_one.locator('.workspace-action-panel').get_by_role('button', name='Client files').click()
-            manager_dialog.wait_for(state='visible')
-            if manager_dialog.locator('#management-title').inner_text() != 'Client files':
-                raise RuntimeError('Client files popup did not open')
-            page_one.mouse.click(5, 5)
-            manager_dialog.wait_for(state='hidden')
+            panel = page_one.locator('.workspace-action-panel')
+            removed = {"Client files", "Codex accounts", "Move tab left", "Move tab right",
+                       "Hide other tabs", "Hide tabs to the right", "Launch Codex in directories"}
+            remaining = removed.intersection(panel.locator("button").all_text_contents())
+            if remaining:
+                raise RuntimeError(f"Unexpected workspace actions: {remaining}")
+            home_url = panel.get_by_role("link", name="All windows").evaluate("link => link.href")
+            page_one.locator('details.workspace-actions summary').click()
+            home = page_one.context.new_page()
+            try:
+                home.goto(home_url)
+                home.get_by_role("button", name="Codex accounts", exact=True).wait_for()
+                home.get_by_role("button", name="Client files", exact=True).click()
+                files_dialog = home.locator('#management-dialog')
+                files_dialog.wait_for(state='visible')
+                if files_dialog.locator('#management-title').inner_text() != 'Client files':
+                    raise RuntimeError('Client files popup did not open')
+                home.mouse.click(5, 5)
+                files_dialog.wait_for(state='hidden')
+            finally:
+                home.close()
             checks['client_files_backdrop_dismissal'] = True
 
             click_action(page_one, "Rename tab")
@@ -1327,6 +1354,17 @@ def main() -> None:
             if not checks["unauthenticated_redirect"]:
                 raise RuntimeError("unauthenticated browser was not redirected")
 
+            if not validated_refreshes:
+                with page_one.expect_response(
+                    lambda response: response.url == window_url and response.status == 304,
+                    timeout=15000,
+                ):
+                    page_one.bring_to_front()
+            for page in (page_one, page_two):
+                page.locator('#termdeck-app[data-termdeck-state="ready"][aria-busy="false"]').wait_for()
+            checks["validated_window_refreshes"] = len(validated_refreshes)
+            if not validated_refreshes:
+                raise RuntimeError("Did not observe a valid conditional window refresh")
             screenshot = evidence / "terminal-final.png"
             page_one.screenshot(path=str(screenshot), full_page=True)
             checks["screenshot_sha256"] = sha256(screenshot)

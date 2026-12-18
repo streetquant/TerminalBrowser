@@ -3,6 +3,7 @@
 
 from pathlib import Path
 import json
+import os
 
 from playwright.sync_api import sync_playwright
 
@@ -15,22 +16,22 @@ PALETTE_SCRIPT = SCRIPT.with_name("codex-palette.js")
 def main():
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(
-            executable_path="/usr/bin/brave", headless=False,
+            executable_path=os.environ.get("BROWSER_EXE", "/usr/bin/brave"), headless=not os.environ.get("DISPLAY"),
             args=["--no-sandbox", "--disable-dev-shm-usage"],
         )
         try:
             page = browser.new_page()
             page.set_content("""<!doctype html><html><body>
-                <div id="root"><div class="workspace-shell"></div></div>
+                <div id="root"><div class="workspace-title"></div><div class="workspace-tabbar"></div>
+                <div class="workspace-shell"></div></div>
                 <div id="toolbar"></div><details id="menu"><summary>Actions</summary></details>
             </body></html>""")
+            page.add_script_tag(path=str(SCRIPT.with_name("app.js")))
             page.add_script_tag(path=str(PALETTE_SCRIPT))
             page.add_script_tag(path=str(SCRIPT))
             page.evaluate("""() => {
                 window.calls = [];
                 window.failBetaOnce = true;
-                window.T1000Backdrop = () => {};
-                window.T1000Management.workspace = () => ({menuItems: () => []});
                 let nextId = 0;
                 window.T1000Files = {
                     id: () => String(++nextId).padStart(32, '0'),
@@ -72,8 +73,8 @@ def main():
                 menu.append(...tools.menuItems());
                 tools.updateTabs([{id: 'current', title: 'current', cwd: '/projects', status: 'running'}], 'current');
             }""")
-            page.locator("#menu summary").click()
-            page.get_by_role("button", name="Launch Codex in directories").click()
+            assert "Launch Codex in directories" not in page.locator("#menu button").all_text_contents()
+            page.keyboard.press("Control+Shift+p")
             picker = page.get_by_role("combobox", name="Directory")
             picker.wait_for()
             page.get_by_text("2 host directories available").wait_for()
@@ -98,8 +99,7 @@ def main():
             assert page.get_by_role("link", name="Open window").count() == 2
             assert page.get_by_role("button", name="Retry unresolved").is_disabled()
             page.evaluate("document.querySelector('#workspace-tools-dialog').close()")
-            page.locator("#menu summary").click()
-            page.get_by_role("button", name="Launch Codex in directories").click()
+            page.keyboard.press("Control+Shift+p")
             page.get_by_role("textbox", name="Parent directory on TermDeck host").fill("/home/arch")
             page.get_by_role("button", name="Refresh directories").click()
             page.get_by_text("515 host directories available.", exact=False).wait_for()

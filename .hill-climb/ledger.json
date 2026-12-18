@@ -1,0 +1,139 @@
+{
+  "contracts": [
+    {
+      "bead_id": "t1000-web-terminal-copy-scroll-3gb",
+      "contract_sha256": "0de761cd3ae0586fcaae1f4b40b3b4afe3509b7b31ee31736e2265f056fd1a97",
+      "created_at_utc": "2026-12-18T04:04:48Z",
+      "implementer_id": "GoldenOak",
+      "registered_at_utc": "2026-12-18T04:04:49Z",
+      "tier1": {
+        "baseline": 2,
+        "baseline_evidence": "ctrl-l [[[12]], [0, 0], '$ ']\nstart [77, 77]\nswipe [[77, 77], [[12]]]",
+        "baseline_measured_at_utc": "2026-12-18T04:04:48Z",
+        "bound": 0,
+        "direction": "minimize",
+        "gaming_vectors": [
+          "Use a real xterm instance and actual rendered menu controls, never stub the implementation."
+        ],
+        "invariants": [
+          "Ctrl+L reaches the application. Existing commands and other menu entries remain usable."
+        ],
+        "math_definition": "Count failed browser paths: missing pre-Ctrl+L line and no upward movement after one 198px downward finger drag.",
+        "measurement_cmd": "python3 scripts/check_web_touch_scrollback.py",
+        "metric_id": "t1000_ctrl_l_and_touch_stalled_paths",
+        "metric_kind": "bounded_gap",
+        "target": 0,
+        "unit": "count"
+      },
+      "tier2_guardrails": [
+        {
+          "baseline": 4.200000047683716,
+          "direction": "minimize",
+          "measurement_cmd": "python3 scripts/check_web_touch_scrollback.py",
+          "metric_id": "terminal_write_p95_ms",
+          "threshold": 5
+        }
+      ]
+    },
+    {
+      "bead_id": "t1000-history-1-3ml",
+      "contract_sha256": "aba5851d22a40355a2835350ec88bb72f4e7bbe3f7b017a1bdbad91b94be3812",
+      "created_at_utc": "2026-12-18T04:04:48Z",
+      "implementer_id": "GoldenOak",
+      "registered_at_utc": "2026-12-18T04:04:49Z",
+      "tier1": {
+        "baseline": 7,
+        "baseline_evidence": "menu ['Settings \u00b7 themes and fonts', 'New window', 'Client files', 'Codex accounts', 'Rename window', 'Kill window permanently\u2026', 'Tab manager', 'Move tab to window\u2026', 'Move tab left', 'Move tab right', 'Hide other tabs', 'Hide tabs to the right', 'Show/hide Tabs pane', 'Search tabs', 'Hidden tabs', 'Launch Codex in directories', 'Find in terminal', 'Keyboard shortcuts']",
+        "baseline_measured_at_utc": "2026-12-18T04:04:48Z",
+        "bound": 0,
+        "direction": "minimize",
+        "gaming_vectors": [
+          "Use a real xterm instance and actual rendered menu controls, never stub the implementation."
+        ],
+        "invariants": [
+          "Ctrl+L reaches the application. Existing commands and other menu entries remain usable."
+        ],
+        "math_definition": "Count of seven user-specified actions still present in the rendered workspace action menu.",
+        "measurement_cmd": "python3 scripts/check_web_appearance.py",
+        "metric_id": "t1000_unwanted_window_menu_entries",
+        "metric_kind": "bounded_gap",
+        "target": 0,
+        "unit": "count"
+      },
+      "tier2_guardrails": [
+        {
+          "baseline": 4.200000047683716,
+          "direction": "minimize",
+          "measurement_cmd": "python3 scripts/check_web_touch_scrollback.py",
+          "metric_id": "terminal_write_p95_ms",
+          "threshold": 5
+        }
+      ]
+    }
+  ],
+  "enforced_since": "2026-12-18T04:04:49Z",
+  "iterations": {
+    "t1000-history-1-3ml": [
+      {
+        "evidence": "menu ['Settings \u00b7 themes and fonts', 'New window', 'Rename window', 'Kill window permanently\u2026', 'Tab manager', 'Move tab to window\u2026', 'Show/hide Tabs pane', 'Search tabs', 'Hidden tabs', 'Find in terminal', 'Keyboard shortcuts']",
+        "measured_at_utc": "2026-12-18T04:09:54Z",
+        "meets_min_2x": true,
+        "multiple": "inf",
+        "note": "Chromium rendered workspace actions now have all seven entries absent. Confirm shortcut and dialogs separately.",
+        "stretch_10x_met": true,
+        "value": 0.0
+      }
+    ],
+    "t1000-web-terminal-copy-scroll-3gb": [
+      {
+        "evidence": "ctrl_l: [[{\"bytes\": [12], \"wheel\": false}], 2, \"visible-marker\", \"$ \"], \"start\": 99, \"swipe\": 99",
+        "measured_at_utc": "2026-12-18T04:08:57Z",
+        "meets_min_2x": true,
+        "multiple": 2.0,
+        "note": "Preserved Ctrl+L in browser. Investigating swipe and native wheel movement on worker.",
+        "stretch_10x_met": false,
+        "value": 1.0
+      },
+      {
+        "evidence": "{\"ctrl_l\": [[{\"bytes\": [12], \"wheel\": false}], 2, \"visible-marker\", \"$ \"], \"start\": 82, \"swipe\": 72}\n{\"failed_scroll_paths\": 0, \"writes\": {\"p50_ms\": 4.300000190734863, \"p95_ms\": 6.900000095367432}, \"app_pages\": [{\"direction\": \"up\", \"count\": 1}], \"mouse_reports\": 10}",
+        "measured_at_utc": "2026-12-18T04:19:34Z",
+        "meets_min_2x": true,
+        "multiple": "inf",
+        "note": "Chromium with worker fonts. Ctrl+L preserved two rows and a 198px swipe moved 10 lines. One overloaded tara run exceeded 5ms p95. Interleaved 480-write comparison on sama p95 matched 4.4ms and 120-key render p95 16.2 to 16.1ms. Verify independently.",
+        "stretch_10x_met": true,
+        "value": 0.0
+      }
+    ]
+  },
+  "receipts": [
+    {
+      "achieved": 0.0,
+      "baseline": 2,
+      "bead_id": "t1000-web-terminal-copy-scroll-3gb",
+      "contract_sha256": "0de761cd3ae0586fcaae1f4b40b3b4afe3509b7b31ee31736e2265f056fd1a97",
+      "evidence": "{\"ctrl_l\": [[{\"bytes\": [12], \"wheel\": false}], 2, \"visible-marker\", \"$ \"], \"start\": 74, \"swipe\": 62}\n{\"failed_scroll_paths\": 0, \"writes\": {\"p50_ms\": 4.100000023841858, \"p95_ms\": 4.699999928474426}, \"app_pages\": [{\"direction\": \"up\", \"count\": 1}], \"mouse_reports\": 12}",
+      "iterations_count": 2,
+      "measured_at_utc": "2026-12-18T04:25:16Z",
+      "metric_id": "t1000_ctrl_l_and_touch_stalled_paths",
+      "multiple": "inf",
+      "schema": "hill-climb.receipt.v1",
+      "stretch_10x_met": true,
+      "verifier_id": "SunnyBirch"
+    },
+    {
+      "achieved": 0.0,
+      "baseline": 7,
+      "bead_id": "t1000-history-1-3ml",
+      "contract_sha256": "aba5851d22a40355a2835350ec88bb72f4e7bbe3f7b017a1bdbad91b94be3812",
+      "evidence": "{\"ok\": true, \"applied\": {\"fontSize\": 24, \"cursorStyle\": \"bar\", \"palette\": \"#2e3440\", \"cursorColor\": \"#ffffff\", \"fontFamily\": \"monospace\", \"blink\": false, \"scrollback\": 1200, \"overflow\": \"true\", \"clientWidth\": 1184, \"scrollWidth\": 3680, \"columns\": 160, \"rows\": 45, \"saved\": {\"fontSize\": 24, \"cursorStyle\": \"bar\", \"cursorBlink\": false, \"palette\": \"nord\", \"font\": \"system\", \"fontFamily\": \"\", \"cursorColor\": \"\", \"scrollback\": 1200, \"chrome\": \"light\", \"density\": \"compact\", \"uiFont\": \"Liberation Sans\", \"uiScale\": 1, \"reduceMotion\": false}}, \"restored\": {\"fontSize\": 24, \"cursorStyle\": \"bar\", \"palette\": \"#2e3440\", \"cursorColor\": \"#ffffff\", \"fontFamily\": \"monospace\", \"blink\": false, \"scrollback\": 1200, \"overflow\": \"true\", \"clientWidth\": 744, \"scrollWidth\": 3680, \"columns\": 160, \"rows\": 45, \"saved\": {\"fontSize\": 24, \"cursorStyle\": \"bar\", \"cursorBlink\": false, \"palette\": \"nord\", \"font\": \"system\", \"fontFamily\": \"\", \"cursorColor\": \"\", \"scrollback\": 1200, \"chrome\": \"light\", \"density\": \"compact\", \"uiFont\": \"Liberation Sans\", \"uiScale\": 1, \"reduceMotion\": false}}, \"reset\": {\"fontSize\": 13, \"cursorStyle\": \"block\", \"palette\": \"#0a0d13\", \"cursorColor\": \"#ffffff\", \"fontFamily\": \"\\\"Cascadia Mono\\\", \\\"JetBrains Mono\\\", \\\"Iosevka Term\\\", \\\"SFMono-Regular\\\", Consolas, \\\"Liberation Mono\\\", monospace\", \"blink\": false, \"scrollback\": 20000, \"overflow\": \"true\", \"clientWidth\": 744, \"scrollWidth\": 1920, \"columns\": 160, \"rows\": 45, \"saved\": {\"fontSize\": 13, \"cursorStyle\": \"block\", \"cursorBlink\": false, \"palette\": \"t1000\", \"font\": \"auto\", \"fontFamily\": \"\", \"cursorColor\": \"\", \"scrollback\": 20000, \"chrome\": \"noir\", \"density\": \"compact\", \"uiFont\": \"\", \"uiScale\": 1, \"reduceMotion\": false}}}",
+      "iterations_count": 1,
+      "measured_at_utc": "2026-12-18T04:25:17Z",
+      "metric_id": "t1000_unwanted_window_menu_entries",
+      "multiple": "inf",
+      "schema": "hill-climb.receipt.v1",
+      "stretch_10x_met": true,
+      "verifier_id": "SunnyBirch"
+    }
+  ],
+  "schema": "hill-climb.ledger.v1"
+}

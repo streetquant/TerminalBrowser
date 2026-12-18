@@ -448,7 +448,7 @@ window.T1000UI = (() => {
     searchButton.title = "Search tabs (Ctrl+Shift+K)";
     searchButton.setAttribute("aria-label", "Search tabs");
     toolbar.append(searchButton);
-    const handlers = [["Show/hide Tabs pane", () => toggleSidebar()], ["Search tabs", searchTabs], ["Hidden tabs", hiddenTabs], ["Launch Codex in directories", commandPalette], ["Find in terminal", find], ["Keyboard shortcuts", shortcuts]];
+    const handlers = [["Show/hide Tabs pane", () => toggleSidebar()], ["Search tabs", searchTabs], ["Hidden tabs", hiddenTabs], ["Find in terminal", find], ["Keyboard shortcuts", shortcuts]];
     window.addEventListener("keydown", event => {
       if (event.defaultPrevented || !event.ctrlKey || !event.shiftKey || event.altKey || event.metaKey || root.querySelector("dialog[open]")) return;
       const action = { k: searchTabs, p: commandPalette, f: find }[event.key.toLowerCase()];
@@ -770,6 +770,13 @@ window.T1000Management = (() => {
     const live = el("input"); live.type = "checkbox"; live.checked = true;
     const liveLabel = el("label", "workspace-check"); liveLabel.append(live, el("span", "", "Live updates"));
     filters.append(search, view, scope, button("Refresh", () => load()), liveLabel);
+    if (workspace && activeRows().length) {
+      const current = el("details", "manager-active-actions");
+      current.append(el("summary", "", "Active tab actions"),
+        button("Hide other tabs", () => hideRelative(false)),
+        button("Hide tabs to the right", () => hideRelative(true)));
+      filters.append(current);
+    }
     const count = el("p", "manager-count"); count.setAttribute("role", "status");
     const actions = el("div", "manager-actions"); actions.setAttribute("aria-label", "Selected tab actions");
     const tableBox = el("div", "manager-table-scroll"); tableBox.tabIndex = 0; tableBox.setAttribute("aria-label", "Scrollable tab table");
@@ -905,7 +912,13 @@ window.T1000Management = (() => {
     bar.addEventListener("drop", event => { if (!dragged) return; event.preventDefault(); const target = event.target.closest('[role="tab"]')?.dataset.paneId; const from = dragged; dragged = ""; if (target) reorder(from, target).catch(error); });
     bar.addEventListener("dragend", () => { dragged = ""; });
     window.addEventListener("keydown", event => { if (!event.ctrlKey || !event.shiftKey || !["PageUp", "PageDown"].includes(event.key) || document.querySelector("dialog[open]")) return; event.preventDefault(); event.stopImmediatePropagation(); shiftTab(event.key === "PageUp" ? -1 : 1).catch(error); }, true);
-    const handlers = [["New window", () => nameWindow()], ["Client files", clientFiles], ["Codex accounts", accounts], ["Rename window", () => nameWindow(true)], ["Kill window permanently…", () => killWindow(workspace?.getWindow()?.id)], ["Tab manager", manager], ["Move tab to window…", () => moveTabs(activeRows())], ["Move tab left", () => shiftTab(-1)], ["Move tab right", () => shiftTab(1)], ["Hide other tabs", () => hideRelative(false)], ["Hide tabs to the right", () => hideRelative(true)]];
+    const handlers = [
+      ["New window", () => nameWindow()],
+      ["Rename window", () => nameWindow(true)],
+      ["Kill window permanently…", () => killWindow(workspace?.getWindow()?.id)],
+      ["Tab manager", manager],
+      ["Move tab to window…", () => moveTabs(activeRows())],
+    ];
     return {menuItems: () => handlers.map(([name, handler]) => button(name, handler))};
   }
   return {configure, home, workspace: attachWorkspace, killWindow, appearance: data => request({operation: "appearance", ...data})};

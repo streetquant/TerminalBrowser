@@ -93,6 +93,87 @@
       if (!mouseFrame) flushMouse();
     };
     const consume = event => { event.preventDefault(); event.stopImmediatePropagation(); };
+    // Readline under tmux clears with CUP home + ED0, other shells use ED2.
+    // Intercept only the clear following Ctrl+L. Keeping scroll-on-erase on
+    // permanently would save every normal-screen TUI repaint as history.
+    let clearHandler = null, clearTimer = 0;
+    const cancelClear = () => {
+      clearHandler?.dispose();
+      clearHandler = null;
+      window.clearTimeout(clearTimer);
+    };
+    subscriptions.push(terminal.onKey(({key}) => {
+      if (clearHandler) cancelClear();
+      if (key !== "\x0c" || !localBuffer()) return;
+      clearHandler = terminal.parser.registerCsiHandler({final: "J"}, ([mode]) => {
+        const buffer = terminal.buffer.active;
+        const full = mode === 2 || (mode === 0 && buffer.cursorX === 0 && buffer.cursorY === 0);
+        if (!full || !localBuffer()) return false;
+        cancelClear();
+        // xterm 6 exposes no public synchronous ED2. Use its native erase
+        // handler in parser order, including when the prompt shares this write.
+        const handler = terminal._core?._inputHandler;
+        if (!handler?.eraseInDisplay) return false;
+        const original = terminal.options.scrollOnEraseInDisplay;
+        terminal.options.scrollOnEraseInDisplay = true;
+        try { return handler.eraseInDisplay({params: [2]}); }
+        finally { terminal.options.scrollOnEraseInDisplay = original; }
+      });
+      clearTimer = window.setTimeout(cancelClear, 3000);
+    }));
+    // A finger moves the content. Keep horizontal panning and pinch zoom
+    // native, and defer keyboard focus until a tap has actually completed.
+    let touch = null;
+    const cancelTouch = () => { touch = null; };
+    const touchPointer = event => {
+      if (event.pointerType === "touch") event.stopPropagation();
+    };
+    const touchStart = event => {
+      const point = event.touches[0];
+      touch = event.touches.length === 1 ? {
+        id: point.identifier, x: point.clientX, y: point.clientY, moving: false, pixels: 0, mode: mouseMode(),
+      } : null;
+    };
+    const touchMove = event => {
+      if (!touch) return;
+      const point = event.touches[0];
+      if (event.touches.length !== 1 || point.identifier !== touch.id || mouseMode() !== touch.mode) {
+        cancelTouch(); return;
+      }
+      let dy = touch.y - point.clientY;
+      if (!touch.moving) {
+        const dx = Math.abs(point.clientX - touch.x);
+        if (Math.max(dx, Math.abs(dy)) < 6) return;
+        if (dx > Math.abs(dy)) { cancelTouch(); return; }
+        touch.moving = true;
+      }
+      if (event.cancelable) event.preventDefault();
+      touch.y = point.clientY;
+      if (host.dataset.termdeckOverflow === "true") {
+        const top = host.scrollTop;
+        host.scrollTop += dy;
+        dy -= host.scrollTop - top;
+      }
+      if (!dy) return;
+      const mouse = hasMouseWheel(), app = mouse || !localBuffer();
+      if (app && !isController()) {
+        notice("Tap the terminal to scroll this app.");
+        cancelTouch(); return;
+      }
+      if (Math.sign(dy) !== Math.sign(touch.pixels)) touch.pixels = 0;
+      touch.pixels += dy;
+      const step = app && !mouse ? 120 : linePixels;
+      const ticks = Math.trunc(touch.pixels / step);
+      if (!ticks) return;
+      touch.pixels -= ticks * step;
+      if (mouse) queueMouse(ticks, point);
+      else if (app) options.onApplicationScroll?.(ticks < 0 ? "up" : "down", Math.min(3, Math.abs(ticks)));
+      else terminal.scrollLines(ticks);
+    };
+    const touchEnd = event => {
+      if (touch && !touch.moving && !event.touches.length) terminalApi.focus();
+      cancelTouch();
+    };
     const wheel = (event) => {
       if (disposed) return;
       wheelEvent = null;
@@ -164,6 +245,11 @@
     live.addEventListener("pointerdown", stopFocusIntent);
     live.addEventListener("click", returnLive);
     if (screen) {
+      screen.addEventListener("pointerdown", touchPointer);
+      screen.addEventListener("touchstart", touchStart, {passive: true});
+      screen.addEventListener("touchmove", touchMove, {passive: false});
+      screen.addEventListener("touchend", touchEnd);
+      screen.addEventListener("touchcancel", cancelTouch);
       const remember = height => { if (Number.isFinite(height) && height > 0 && terminal.rows > 0) linePixels = Math.max(1, height / terminal.rows); };
       remember(screen.getBoundingClientRect().height);
       if (typeof window.ResizeObserver === "function") {
@@ -175,6 +261,7 @@
     host.addEventListener("mousemove", guardViewerHover, true);
     subscriptions.push(terminal.onScroll(scheduleUpdate), terminal.onWriteParsed(scheduleUpdate));
     subscriptions.push(terminal.buffer.onBufferChange(() => {
+      cancelClear(); cancelTouch();
       residual = mouseResidual = mouseTicks = 0; mouseGesture = null;
       window.cancelAnimationFrame(mouseFrame); mouseFrame = 0;
       renderedState = ""; update();
@@ -185,6 +272,12 @@
       dispose() {
         if (disposed) return;
         disposed = true; wheelEvent = null;
+        cancelClear(); cancelTouch();
+        screen?.removeEventListener("pointerdown", touchPointer);
+        screen?.removeEventListener("touchstart", touchStart);
+        screen?.removeEventListener("touchmove", touchMove);
+        screen?.removeEventListener("touchend", touchEnd);
+        screen?.removeEventListener("touchcancel", cancelTouch);
         window.clearTimeout(noticeTimer); window.cancelAnimationFrame(updateFrame); window.cancelAnimationFrame(mouseFrame);
         geometryObserver?.disconnect();
         host.removeEventListener("wheel", wheel, true); host.removeEventListener("mousemove", guardViewerHover, true);
