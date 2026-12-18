@@ -1579,9 +1579,17 @@ html[data-density="comfortable"] .workspace-main { grid-template-rows: max(48px,
 .management-confirm { max-height: 85dvh; overflow: auto; padding: 20px; }
 .management-confirm-list { max-height: 28dvh; overflow: auto; padding-left: 20px; }
 .manager-inline-editor { display: flex; gap: 8px; align-items: end; flex-wrap: wrap; }
-.manager-composer { border-top: 1px solid var(--td-border); padding-top: 12px; }
-.manager-composer summary { cursor: pointer; color: var(--td-muted); }
-.manager-composer textarea { box-sizing: border-box; width: 100%; resize: vertical; padding: 10px; margin-block: 12px; }
+.manager-pagination[hidden], .manager-details[hidden] { display: none; }
+.manager-more { position: relative; }
+.manager-more[inert] { opacity: .45; }
+.manager-more summary { list-style: none; cursor: pointer; padding: 6px 10px; border: 1px solid var(--td-border-strong); border-radius: var(--td-radius-sm); background: var(--td-bg-raised); color: var(--td-fg-strong); }
+.manager-more summary::-webkit-details-marker { display: none; }
+.manager-more summary::after { content: " \25BE"; }
+.manager-more-menu { position: absolute; top: calc(100% + 4px); left: 0; z-index: 3; display: grid; min-width: 150px; gap: 2px; padding: 4px; border: 1px solid var(--td-border-strong); border-radius: var(--td-radius-sm); background: var(--td-raised); }
+.manager-more-menu button { border: 0; text-align: left; }
+.manager-details { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 4px 16px; margin: 0; padding: 10px 12px; border: 1px solid var(--td-border); font-size: .92em; }
+.manager-details > dt { color: var(--td-muted); font-size: .85em; }
+.manager-details > dd { margin: 0 0 6px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .settings-section { color: var(--td-fg); font-size: 1em; font-weight: 600; letter-spacing: 0; margin: 8px 0 0; padding-bottom: 8px; border-bottom: 1px solid var(--td-border); }
 html[data-reduce-motion="true"] *, html[data-reduce-motion="true"] *::before, html[data-reduce-motion="true"] *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
 @media (max-width: 600px) {

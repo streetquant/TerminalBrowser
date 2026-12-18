@@ -33,7 +33,7 @@ def workspace_validator():
     return module._validate_workspace_contract, source
 
 
-def test_confirmed_manager_send_is_distinct_from_normal_terminal_input():
+def test_workspace_has_no_http_terminal_input_and_keeps_bulk_confirmation():
     validate, source = workspace_validator()
     validate(source)
 
@@ -45,8 +45,8 @@ def test_obsolete_controls_and_unscoped_input_stay_forbidden(suffix):
         validate(source + suffix)
 
 
-@pytest.mark.parametrize("contract", ['if (!accepted) return', 'rows.length > 128', 'control.indeterminate', 'cancel.focus()'])
-def test_manager_send_cannot_drop_confirmation_or_bounds(contract):
+@pytest.mark.parametrize("contract", ['if (!accepted) return', 'rows.length > 128', 'confirm.showModal()', 'cancel.focus()'])
+def test_bulk_action_cannot_drop_confirmation_or_bounds(contract):
     validate, source = workspace_validator()
     with pytest.raises(RuntimeError):
         validate(source.replace(contract, 'removed'))

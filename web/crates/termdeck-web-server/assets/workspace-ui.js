@@ -674,11 +674,11 @@ window.T1000Management = (() => {
     if (!rows.length) throw new Error("Select at least one tab.");
     if (rows.length > 128) throw new Error("Select no more than 128 tabs at a time.");
     const ids = rows.map(row => row.id);
-    if (["pause", "pause-hot", "kill", "remove", "archive", "hide"].includes(action)) {
+    if (["pause", "kill", "remove", "hide"].includes(action)) {
       const confirm = el("dialog", "workspace-dialog management-confirm");
-      const title = el("h2", "", `${action === "kill" ? "Stop processes" : action === "remove" ? "Remove saved records" : action === "pause-hot" ? "Pause hot processes" : action[0].toUpperCase() + action.slice(1)} — ${rows.length} tabs?`);
+      const title = el("h2", "", `${action === "kill" ? "Stop processes" : action === "remove" ? "Remove saved records" : action[0].toUpperCase() + action.slice(1)} — ${rows.length} tabs?`);
       title.id = "management-confirm-title"; confirm.setAttribute("aria-labelledby", title.id);
-      const description = el("p", "subtle", action === "kill" ? "This stops the selected terminal processes. Pinned tabs are protected." : action === "remove" ? "Only confirmed stopped, unpinned records will be deleted. This cannot be undone." : "Only the tabs listed below are affected. Pinned tabs are protected from hide, archive and Pause hot.");
+      const description = el("p", "subtle", action === "kill" ? "This stops the selected terminal processes. Pinned tabs are protected." : action === "remove" ? "Only confirmed stopped, unpinned records will be deleted. This cannot be undone." : "Only the tabs listed below are affected. Pinned tabs are protected from Hide.");
       const list = el("ul", "management-confirm-list"); for (const row of rows) list.append(el("li", "", row.name || row.title || row.id));
       const controls = el("div", "workspace-dialog-actions");
       const accepted = await new Promise(resolve => {
@@ -730,88 +730,20 @@ window.T1000Management = (() => {
     const index = win.panes.findIndex(pane => (pane.sessionId || pane.id) === active.id);
     if (win.panes[index + delta]) await reorder(win.panes[index].id, win.panes[index + delta].id);
   }
-  async function hideRelative(right) {
-    const win = workspace.getWindow(), active = activeRows()[0];
-    if (!win || !active || !open(right ? "Hide tabs to the right" : "Hide other tabs")) return;
-    const index = win.panes.findIndex(pane => (pane.sessionId || pane.id) === active.id);
-    const rows = win.panes.filter((pane, i) => i !== index && (!right || i > index) && !pane.pinned).map(pane => ({id: pane.sessionId || pane.id, name: pane.title}));
-    body.append(el("p", "subtle", "Hiding tabs does not stop their processes. Reopen them from Hidden tabs or the manager."));
-    await bulk("hide", rows);
-  }
-  async function sendSelected(rows, text, enter) {
-    if (!rows.length || rows.length > 128) throw new Error("Select between 1 and 128 tabs.");
-    if (!text || new TextEncoder().encode(text).length > 32000 || /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(text)) throw new Error("Enter text without control codes, up to 32 KB.");
-    const confirm = el("dialog", "workspace-dialog management-confirm");
-    const title = el("h2", "", `Send ${enter ? "text + Enter" : "text"} to ${rows.length} terminals?`);
-    title.id = "management-send-title"; confirm.setAttribute("aria-labelledby", title.id);
-    const summary = el("p", "subtle", enter ? "This will submit the text in every listed terminal. It takes keyboard control for this action." : "Text is pasted into every listed terminal. No Enter key is sent, but newlines in the text may still execute commands. This takes keyboard control for the action.");
-    const preview = el("pre", "manager-preview", text), list = el("ul", "management-confirm-list");
-    for (const row of rows) list.append(el("li", "", `${row.window} / ${row.name}`));
-    const controls = el("div", "workspace-dialog-actions");
-    const accepted = await new Promise(resolve => {
-      const cancel = button("Cancel", () => confirm.close("cancel"));
-      controls.append(cancel, button("Send to selected terminals", () => confirm.close("send"), "primary"));
-      confirm.append(title, summary, list, preview, controls); document.body.append(confirm);
-      window.T1000Backdrop(confirm);
-      confirm.addEventListener("close", () => { const accepted = confirm.returnValue === "send"; confirm.remove(); resolve(accepted); }, {once: true});
-      confirm.showModal(); cancel.focus();
-    });
-    if (!accepted) return;
-    if (busy) throw new Error("Wait for the current action to finish.");
-    busy = true; dialog.setAttribute("aria-busy", "true");
-    const results = [];
-    try {
-      const snapshot = await api.snapshot();
-      for (const row of rows) {
-        report(`Sending to ${results.length + 1} of ${rows.length}…`);
-        try {
-          const win = snapshot.windows.find(win => win.id === row.window_id);
-          const pane = win?.panes.find(pane => (pane.sessionId || pane.id) === row.id);
-          if (!pane || pane.status !== "running") throw new Error("Only visible, running terminals can receive text. Reopen or resume this tab first.");
-          const base = `/_termdeck/api/v1/windows/${encodeURIComponent(win.slug)}/panes/${encodeURIComponent(pane.id)}`;
-          let control = await api.postTerminal(base + "/control", {takeover: true});
-          const checkedSequence = () => {
-            if (!control.mine || control.indeterminate || !Number.isSafeInteger(control.next_sequence) || control.next_sequence < 1) throw new Error("Terminal input state is not ready; nothing will be retried.");
-            return control.next_sequence;
-          };
-          control = await api.postTerminal(base + "/input/text", {sequence: checkedSequence(), text});
-          if (enter) control = await api.postTerminal(base + "/input/key", {sequence: checkedSequence(), key: "enter"});
-          checkedSequence();
-          await api.postTerminal(base + "/control/release", {});
-          results.push({id: row.id, ok: true, detail: "sent"});
-        } catch (error) {
-          // Do not retry uncertain input or clear its fence through a CLI send.
-          results.push({id: row.id, ok: false, detail: `Delivery failed or is uncertain; not retried. ${error.message}`});
-        }
-      }
-      report(results.every(row => row.ok) ? `Sent to ${results.length} terminal(s).` : resultsText({results}));
-    } finally { busy = false; dialog.removeAttribute("aria-busy"); }
-  }
   async function manager() {
     if (!open("All tabs", true)) return;
     const filters = el("div", "manager-filters");
-    const search = el("input"); search.type = "search"; search.placeholder = "Search name, window, command or directory"; search.setAttribute("aria-label", "Search manager");
-    const view = selector([["all", "All tabs"], ["visible", "Visible tabs"], ["hidden", "Hidden tabs"], ["history", "Stopped / archived"]]); view.setAttribute("aria-label", "Manager view");
+    const search = el("input"); search.type = "search"; search.placeholder = "Search tabs"; search.setAttribute("aria-label", "Search manager");
+    const view = selector([["visible", "Open tabs"], ["history", "Stopped tabs"], ["all", "All tabs"]]); view.setAttribute("aria-label", "Manager view");
     const scope = selector([["", "All windows"]]); scope.setAttribute("aria-label", "Manager window");
-    const live = el("input"); live.type = "checkbox"; live.checked = true;
-    const liveLabel = el("label", "workspace-check"); liveLabel.append(live, el("span", "", "Live updates"));
-    filters.append(search, view, scope, button("Refresh", () => load()), liveLabel);
-    if (workspace?.openHiddenTabs) {
-      filters.append(button("Hidden tabs", () => { dialog.close(); workspace.openHiddenTabs(); }));
-    }
-    if (workspace && activeRows().length) {
-      const current = el("details", "manager-active-actions");
-      current.append(el("summary", "", "Active tab actions"),
-        button("Hide other tabs", () => hideRelative(false)),
-        button("Hide tabs to the right", () => hideRelative(true)));
-      filters.append(current);
-    }
+    filters.append(search, view, scope);
+    if (workspace?.openHiddenTabs) filters.append(button("Hidden tabs", () => { dialog.close(); workspace.openHiddenTabs(); }));
     const count = el("p", "manager-count"); count.setAttribute("role", "status");
     const actions = el("div", "manager-actions"); actions.setAttribute("aria-label", "Selected tab actions");
     const tableBox = el("div", "manager-table-scroll"); tableBox.tabIndex = 0; tableBox.setAttribute("aria-label", "Scrollable tab table");
     const table = el("table", "manager-table"), head = el("thead"), rowsBody = el("tbody");
     const header = el("tr"); const all = el("input"); all.type = "checkbox"; all.setAttribute("aria-label", "Select this page"); const checkHeader = el("th"); checkHeader.append(all); header.append(checkHeader);
-    const columns = [["name", "Tab"], ["window", "Window"], ["pinned", "Pin"], ["pid", "PID"], ["state", "State"], ["health", "Health"], ["cpu_percent", "CPU %"], ["memory_bytes", "RAM"], ["process_count", "Procs"], ["runtime_seconds", "Runtime"], ["focus_key", "Focus key"], ["pause_key", "Pause key"], ["command", "Command"], ["cwd", "Directory"], ["id", "ID"]];
+    const columns = [["name", "Tab"], ["window", "Window"], ["state", "State"], ["cwd", "Directory"]];
     let rows = [], selected = new Set(), offset = 0, total = 0, sort = "", descending = false, sequence = 0, debounce, timer, loading = false;
     for (const [key, label] of columns) {
       const th = el("th"); th.scope = "col";
@@ -819,50 +751,68 @@ window.T1000Management = (() => {
       header.append(th);
     }
     head.append(header); table.append(head, rowsBody); tableBox.append(table);
+    const details = el("dl", "manager-details"); details.hidden = true; details.setAttribute("aria-label", "Selected tab details");
     const preview = el("pre", "manager-preview"); preview.hidden = true; preview.setAttribute("aria-label", "Terminal output preview");
-    const composer = el("details", "manager-composer");
-    composer.append(el("summary", "", "Send to selected terminals"));
-    const text = el("textarea"); text.rows = 2; text.maxLength = 16000; text.setAttribute("aria-label", "Text for selected terminals"); text.placeholder = "Text for the selected tabs. Sending always asks for confirmation.";
-    const sendActions = el("div", "workspace-dialog-actions");
-    sendActions.append(button("Send text", () => sendSelected(selection(), text.value, false)), button("Send + Enter", () => sendSelected(selection(), text.value, true)), button("Status request", () => sendSelected(selection(), "Pause and summarise your current state in five concise lines. Do not modify files.", true)));
-    composer.append(text, sendActions);
     const footer = el("div", "manager-pagination");
     const previous = button("Previous", () => { offset = Math.max(0, offset - 100); return load(); });
     const next = button("Next", () => { offset += 100; return load(); });
-    footer.append(previous, next, el("span", "subtle", "100 rows per page · column headers sort all matching tabs"));
+    footer.append(previous, next);
     function selection() { return rows.filter(row => selected.has(row.id)); }
     const selectionButtons = [];
-    const addAction = (label, action, single = false, cls = "") => {
-      const control = button(label, action, cls); control.dataset.single = String(single); selectionButtons.push(control); actions.append(control);
+    const add = (parent, label, action, single = false, cls = "") => {
+      const control = button(label, action, cls); control.dataset.single = String(single); selectionButtons.push(control); parent.append(control); return control;
     };
-    addAction("Open", async () => {
+    add(actions, "Open", async () => {
       const row = selection()[0];
       if (!row.visible) { const result = await run({operation: "bulk", action: "show", ids: [row.id]}); if (!result.ok) throw new Error(resultsText(result)); }
       await navigate(row.window_id, row.id);
     }, true);
-    addAction("Rename", () => {
+    add(actions, "Rename", () => {
       body.querySelector(".manager-inline-editor")?.remove();
       const row = selection()[0]; const editor = el("form", "manager-inline-editor"); const input = el("input"); input.value = row.name; input.required = true; input.maxLength = 100;
       const submit = el("button", "primary", "Save tab name"); submit.type = "submit";
-      editor.append(field("Tab name", input), submit, button("Cancel rename", () => editor.remove())); preview.before(editor); input.focus(); input.select();
+      editor.append(field("Tab name", input), submit, button("Cancel rename", () => editor.remove())); tableBox.before(editor); input.focus(); input.select();
       editor.addEventListener("submit", async event => { event.preventDefault(); if (busy) return; submit.disabled = true; try { await run({operation: "rename", ids: [row.id], name: input.value}); editor.remove(); await load(); await workspace?.refresh(); report("Tab renamed."); } catch (error) { report(error.message); submit.disabled = false; } });
     }, true);
-    addAction("Preview", async () => {
+    const pinButton = add(actions, "Pin", () => bulk(selection().every(row => row.pinned) ? "unpin" : "pin", selection(), load));
+    const pauseButton = add(actions, "Pause", () => bulk(selection().every(row => row.status === "paused") ? "resume" : "pause", selection(), load));
+    const hideButton = add(actions, "Hide", () => bulk(selection().some(row => !row.visible) ? "show" : "hide", selection(), load));
+    const more = el("details", "manager-more"), menu = el("div", "manager-more-menu");
+    more.append(el("summary", "", "More"), menu); actions.append(more);
+    const item = (label, action, single, cls) => add(menu, label, () => { more.open = false; return action(); }, single, cls);
+    item("Move…", () => moveTabs(selection()));
+    item("Preview", async () => {
       const id = selection()[0].id; preview.hidden = false; preview.dataset.sessionId = id; preview.textContent = "Loading…";
       const data = await request({operation: "capture", ids: [id]});
       if (selected.size === 1 && selected.has(id) && preview.isConnected) { preview.hidden = false; preview.textContent = data.capture || "No captured output."; }
     }, true);
-    addAction("Move…", () => moveTabs(selection()));
-    for (const [action, label] of [["pause", "Pause"], ["resume", "Resume"], ["pin", "Pin"], ["unpin", "Unpin"], ["hide", "Hide"], ["show", "Reopen"], ["archive", "Archive"], ["pause-hot", "Pause hot"], ["kill", "Kill…"], ["remove", "Remove…"]]) addAction(label, () => bulk(action, selection(), load), false, action === "kill" || action === "remove" ? "danger" : "");
+    item("Kill…", () => bulk("kill", selection(), load), false, "danger");
+    item("Remove…", () => bulk("remove", selection(), load), false, "danger");
+    function showDetails() {
+      const row = selected.size === 1 ? selection()[0] : null;
+      details.hidden = !row; details.replaceChildren();
+      if (!row) return;
+      for (const [label, value] of [["Health", row.health], ["PID", row.pid], ["CPU %", row.cpu_percent], ["RAM", row.memory], ["Processes", row.process_count], ["Runtime", row.runtime], ["Focus key", row.focus_key], ["Pause key", row.pause_key], ["Command", row.command], ["ID", row.id]]) {
+        const text = value === undefined || value === null || value === "" ? "—" : String(value);
+        const dd = el("dd", "", text); dd.title = text; details.append(el("dt", "", label), dd);
+      }
+    }
     function updateSelection() {
+      const chosen = selection();
       if (preview.dataset.sessionId && (selected.size !== 1 || !selected.has(preview.dataset.sessionId))) preview.hidden = true;
       count.textContent = `${total ? offset + 1 : 0}–${offset + rows.length} of ${total} tabs · ${selected.size} selected`;
       all.checked = rows.length > 0 && selected.size === rows.length; all.indeterminate = selected.size > 0 && selected.size < rows.length;
+      pinButton.textContent = chosen.length && chosen.every(row => row.pinned) ? "Unpin" : "Pin";
+      pauseButton.textContent = chosen.length && chosen.every(row => row.status === "paused") ? "Resume" : "Pause";
+      hideButton.textContent = chosen.some(row => !row.visible) ? "Reopen" : "Hide";
       for (const control of selectionButtons) control.disabled = !selected.size || (control.dataset.single === "true" && selected.size !== 1);
+      more.inert = !selected.size; if (!selected.size) more.open = false;
+      footer.hidden = total <= 100;
+      showDetails();
     }
     function render() {
       const ordered = [...rows];
-      if (sort) ordered.sort((a, b) => (typeof a[sort] === "number" ? a[sort] - b[sort] : String(a[sort] ?? "").localeCompare(String(b[sort] ?? ""))) * (descending ? -1 : 1));
+      if (sort) ordered.sort((a, b) => String(a[sort] ?? "").localeCompare(String(b[sort] ?? "")) * (descending ? -1 : 1));
       rowsBody.replaceChildren();
       for (const row of ordered) {
         const tr = el("tr"); tr.dataset.sessionId = row.id;
@@ -870,8 +820,8 @@ window.T1000Management = (() => {
         check.addEventListener("change", () => { check.checked ? selected.add(row.id) : selected.delete(row.id); updateSelection(); });
         const td = el("td"); td.append(check); tr.append(td);
         for (const [key] of columns) {
-          const value = key === "memory_bytes" ? row.memory : key === "runtime_seconds" ? row.runtime : key === "pinned" ? row.pinned ? "◆" : "" : row[key] ?? "—";
-          const cell = el("td", "", value); cell.title = String(value); tr.append(cell);
+          const value = (key === "name" && row.pinned ? "◆ " : "") + (row[key] ?? "—");
+          const cell = el("td", "", value); cell.title = value; tr.append(cell);
         }
         tr.addEventListener("dblclick", () => navigate(row.window_id, row.id).catch(error => report(error.message)));
         rowsBody.append(tr);
@@ -880,7 +830,7 @@ window.T1000Management = (() => {
     }
     all.addEventListener("change", () => { selected = all.checked ? new Set(rows.map(row => row.id)) : new Set(); render(); });
     async function load(automatic = false) {
-      if (automatic && (loading || busy || !live.checked || document.hidden || body.querySelector(".manager-inline-editor"))) return;
+      if (automatic && (loading || busy || document.hidden || body.querySelector(".manager-inline-editor"))) return;
       const generation = ++sequence;
       loading = true;
       for (const control of selectionButtons) control.disabled = true;
@@ -900,7 +850,7 @@ window.T1000Management = (() => {
     const reload = () => { offset = 0; load().catch(error => report(error.message)); };
     search.addEventListener("input", () => { clearTimeout(debounce); debounce = setTimeout(reload, 180); });
     view.addEventListener("change", reload); scope.addEventListener("change", reload);
-    body.append(filters, count, actions, tableBox, footer, preview, composer); await load(); search.focus();
+    body.append(filters, count, actions, tableBox, details, footer, preview); await load(); search.focus();
     const tick = async () => {
       if (!dialog.open || heading.textContent !== "All tabs" || !filters.isConnected) return;
       try { await load(true); } catch (error) { report(error.message); }

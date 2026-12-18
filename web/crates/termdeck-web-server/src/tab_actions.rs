@@ -142,6 +142,16 @@ pub(crate) struct HiddenTab {
     pub status: String,
     pub visible: bool,
     pub window_id: String,
+    #[serde(default, skip_serializing)]
+    pub automatic_name: Option<bool>,
+}
+
+/// Final path component, matching `termdeck.command_render.directory_tab_name`.
+fn directory_tab_name(path: &str) -> String {
+    path.rsplit('/')
+        .find(|component| !component.is_empty() && *component != ".")
+        .unwrap_or("root")
+        .to_owned()
 }
 
 fn hidden_tabs(payload: Value, window_id: &str) -> Result<Vec<HiddenTab>, TabActionError> {
@@ -150,14 +160,22 @@ fn hidden_tabs(payload: Value, window_id: &str) -> Result<Vec<HiddenTab>, TabAct
         return Err(TabActionError::InvalidIdentity);
     }
     let mut result = Vec::new();
-    for tab in records {
+    for mut tab in records {
         validate_identity(&tab.id)?;
         if tab.window_id != window_id {
             return Err(TabActionError::InvalidIdentity);
         }
-        validate_text(&tab.name, 2_048, true).map_err(|_| TabActionError::InvalidName)?;
         validate_text(&tab.cwd, MAX_TAB_CWD_BYTES, false)
             .map_err(|_| TabActionError::InvalidCwd)?;
+        // Automatic names follow the directory. The stored name is only the
+        // launch-time fallback, so a hidden tab must not show a stale one.
+        if tab
+            .automatic_name
+            .unwrap_or_else(|| tab.name == directory_tab_name(&tab.cwd))
+        {
+            tab.name = directory_tab_name(&tab.cwd);
+        }
+        validate_text(&tab.name, 2_048, true).map_err(|_| TabActionError::InvalidName)?;
         if !tab.visible
             && matches!(
                 tab.status.as_str(),
@@ -607,6 +625,25 @@ mod tests {
         assert!(hidden_tabs(payload, "other-window").is_err());
         assert!(hidden_tabs(serde_json::json!({}), "main").is_err());
         assert!(hidden_tabs(serde_json::json!([{"id":"td-missing-fields"}]), "main").is_err());
+    }
+
+    #[test]
+    fn hidden_automatic_names_follow_the_directory_and_manual_names_stay() {
+        let payload = serde_json::json!([
+            {"id":"td-auto","name":"arch","automatic_name":true,"cwd":"/warp/projects/softwares/termdeck","status":"running","visible":false,"window_id":"main"},
+            {"id":"td-manual","name":"bluecloud","automatic_name":false,"cwd":"/home/arch","status":"running","visible":false,"window_id":"main"},
+            {"id":"td-legacy","name":"Custom","automatic_name":null,"cwd":"/tmp/work","status":"running","visible":false,"window_id":"main"},
+            {"id":"td-root","name":"x","automatic_name":true,"cwd":"/","status":"running","visible":false,"window_id":"main"}
+        ]);
+        let hidden = hidden_tabs(payload, "main")
+            .unwrap_or_else(|error| panic!("valid hidden tabs: {error}"));
+        let names: Vec<&str> = hidden.iter().map(|tab| tab.name.as_str()).collect();
+        assert_eq!(names, ["termdeck", "bluecloud", "Custom", "root"]);
+        assert!(
+            !serde_json::to_string(&hidden)
+                .unwrap_or_else(|error| panic!("serialize: {error}"))
+                .contains("automatic_name")
+        );
     }
 
     #[test]

@@ -247,26 +247,21 @@ def _run(
 
 
 def _validate_workspace_contract(workspace: str) -> None:
-    # HTTP input is intentional only in the explicitly confirmed multi-tab
-    # manager action. The normal terminal remains WebSocket-only with no
-    # protocol buttons. Behavioral confirmation/receipt tests run in Chromium.
-    start = workspace.find("  async function sendSelected(")
-    end = workspace.find("  async function manager()", start)
-    if start < 0 or end < start:
-        raise RuntimeError("workspace is missing the bounded manager send action")
-    send = workspace[start:end]
-    outside_send = workspace[:start] + workspace[end:]
-    input_paths = {"/control/release", "/input/text", "/input/key"}
+    # The workspace UI never sends terminal input over HTTP: the terminal stays
+    # WebSocket-only. Bulk tab actions keep an explicit, bounded confirmation.
     for value in FRONTEND_FORBIDDEN_TEXT:
         if value == "localStorage":
             continue
-        if value in (outside_send if value in input_paths else workspace):
+        if value in workspace:
             raise RuntimeError(f"workspace tools use forbidden contract: {value}")
-    for required in ("if (!accepted) return", "rows.length > 128", "checkedSequence",
-                     "control.indeterminate", "control.next_sequence", "not retried",
-                     "confirm.showModal()", "cancel.focus()"):
-        if required not in send:
-            raise RuntimeError(f"manager send is missing its safety contract: {required}")
+    start = workspace.find("  async function bulk(")
+    end = workspace.find("  function activeRows()", start)
+    if start < 0 or end < start:
+        raise RuntimeError("workspace is missing the bounded bulk tab action")
+    bulk = workspace[start:end]
+    for required in ("if (!accepted) return", "rows.length > 128", "confirm.showModal()", "cancel.focus()"):
+        if required not in bulk:
+            raise RuntimeError(f"bulk tab action is missing its safety contract: {required}")
     if "http://" in workspace or "https://" in workspace:
         raise RuntimeError("workspace tools must not contain an external origin")
 

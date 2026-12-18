@@ -15,15 +15,15 @@ def check_management(page, *, origin, database, initial_id, created_id, output, 
     before = {item: database_row(database, item) for item in ids}
     dialog = page.locator("#management-dialog")
 
+    more_items = {"Move…", "Preview", "Kill…", "Remove…"}
+
     def manager():
         click_action(page, "All tabs")
         dialog.get_by_role("heading", name="All tabs", exact=True).wait_for()
+        # The manager opens on open tabs only; fixtures also need hidden and stopped rows.
+        dialog.get_by_label("Manager view", exact=True).select_option("all")
+        page.wait_for_function("() => !/Loading tabs/.test(document.querySelector('.manager-count')?.textContent || '')")
         dialog.locator("tbody tr").first.wait_for()
-
-    def active_tab_action(label):
-        manager()
-        dialog.get_by_text("Active tab actions", exact=True).click()
-        dialog.get_by_role("button", name=label, exact=True).click()
 
     def select(items):
         checked = dialog.locator('tbody input[type=checkbox]:checked')
@@ -33,8 +33,13 @@ def check_management(page, *, origin, database, initial_id, created_id, output, 
             dialog.locator(f'tr[data-session-id="{item}"] input[type=checkbox]').check()
 
     def action(label):
-        selected_action = dialog.locator(".manager-actions").get_by_role("button", name=label, exact=True)
-        (selected_action if selected_action.count() else dialog.get_by_role("button", name=label, exact=True)).click()
+        if label in more_items:
+            if not dialog.locator(".manager-more").evaluate("el => el.open"):
+                dialog.locator(".manager-more > summary").click()
+            dialog.locator(".manager-more-menu").get_by_role("button", name=label, exact=True).click()
+        else:
+            selected_action = dialog.locator(".manager-actions").get_by_role("button", name=label, exact=True)
+            (selected_action if selected_action.count() else dialog.get_by_role("button", name=label, exact=True)).click()
         if label in {"Pin", "Unpin", "Resume"}:
             page.wait_for_function("() => document.querySelector('.management-notice')?.textContent === 'Changes saved.'")
 
@@ -53,14 +58,19 @@ def check_management(page, *, origin, database, initial_id, created_id, output, 
         page.wait_for_function("() => !document.querySelector('.management-confirm') && !document.querySelector('#management-dialog').hasAttribute('aria-busy') && /Changes saved|action\\(s\\) failed/.test(document.querySelector('.management-notice')?.textContent || '')")
 
     manager()
-    for heading in ["Tab", "Window", "PID", "Health", "CPU %", "RAM", "Procs", "Runtime", "Command", "Directory"]:
+    for heading in ["Tab", "Window", "State", "Directory"]:
         if dialog.get_by_role("columnheader", name=heading, exact=True).count() != 1:
             raise AssertionError(f"missing manager column: {heading}")
     # The full lifecycle suite intentionally leaves a fixture tab hidden.
     # Restore only these two live fixture identities before bulk-hide checks.
-    select(ids)
-    action("Reopen")
-    page.wait_for_function("() => document.querySelector('.management-notice')?.textContent === 'Changes saved.'")
+    select(ids[:1])
+    for label in ["Health", "PID", "CPU %", "RAM", "Command", "ID"]:
+        if dialog.locator(".manager-details").get_by_text(label, exact=True).count() != 1:
+            raise AssertionError(f"manager details missing: {label}")
+    if any(database_row(database, item)["visible"] == 0 for item in ids):
+        select(ids)
+        action("Reopen")
+        page.wait_for_function("() => document.querySelector('.management-notice')?.textContent === 'Changes saved.'")
     wait_until(lambda: all(database_row(database, item)["visible"] == 1 for item in ids), timeout=10, detail="manager fixture reopen")
     select(ids)
     action("Pin")
@@ -79,46 +89,7 @@ def check_management(page, *, origin, database, initial_id, created_id, output, 
     select(ids)
     action("Resume")
     wait_until(lambda: all(database_row(database, item)["status"] == "running" for item in ids), timeout=10, detail="bulk resume")
-    select(ids)
-    dialog.locator(".manager-composer summary").click()
-    composer = dialog.get_by_label("Text for selected terminals", exact=True)
-    composer.fill("MANAGER_CANCELLED_INPUT")
-    action("Send text")
-    page.locator(".management-confirm").get_by_role("button", name="Cancel", exact=True).click()
     logs = [database.parent / "logs/initial.raw", database.parent / "logs/created.raw"]
-    if any(path.exists() and b"MANAGER_CANCELLED_INPUT" in path.read_bytes() for path in logs):
-        raise AssertionError("cancelled manager input reached a terminal")
-    for label, marker, enter in [("Send text", "MANAGER_TEXT_ONCE", False), ("Send + Enter", "MANAGER_ENTER_ONCE", True)]:
-        composer.fill(marker)
-        action(label)
-        page.locator(".management-confirm").get_by_role("button", name="Send to selected terminals", exact=True).click()
-        # Closing the confirmation schedules its close event. The old send's
-        # success remains visible until the next snapshot arrives. Wait for the
-        # confirmation handler and this whole operation, not that stale notice.
-        page.wait_for_function("() => !document.querySelector('.management-confirm') && !document.querySelector('#management-dialog').hasAttribute('aria-busy') && /Sent to|action\\(s\\) failed/.test(document.querySelector('.management-notice')?.textContent || '')")
-        notice = dialog.locator('.management-notice').inner_text()
-        if notice != 'Sent to 2 terminal(s).':
-            page.screenshot(path=str(output / 'manager-send-failure.png'))
-            raise AssertionError(f'manager input failed: {notice}')
-        def received():
-            for path in logs:
-                raw = path.read_bytes() if path.exists() else b''
-                if marker.encode() not in raw:
-                    return False
-                if enter and b'\r' not in raw[raw.index(marker.encode()) + len(marker):]:
-                    return False
-            return True
-        # tmux acknowledges queuing before the child reads and logs the bytes.
-        # Wait for both text and Enter, not just the earlier text receipt.
-        wait_until(received, timeout=10, detail="manager input and optional Enter received")
-        for path in logs:
-            raw = path.read_bytes()
-            if raw.count(marker.encode()) != 1:
-                raise AssertionError("manager input was duplicated")
-            if enter and b"\r" not in raw[raw.index(marker.encode()) + len(marker):]:
-                raise AssertionError("Send + Enter omitted Enter")
-    dialog.locator(".manager-composer summary").click()
-    result["assertions"]["manager_input_confirmation_exactly_once_and_enter"] = True
     select([created_id])
     action("Rename")
     dialog.get_by_label("Tab name", exact=True).fill("Manager renamed λ")
@@ -148,7 +119,7 @@ def check_management(page, *, origin, database, initial_id, created_id, output, 
     )
     page.keyboard.type('AFTER_MANAGER_CONTROL_RELEASE', delay=2)
     wait_until(lambda: any(path.exists() and b'AFTER_MANAGER_CONTROL_RELEASE' in path.read_bytes() for path in logs), timeout=10, detail='keyboard control after manager send')
-    result["assertions"]["keyboard_control_returns_after_manager_send"] = True
+    result["assertions"]["keyboard_control_returns_after_manager_close"] = True
     result["assertions"]["manager_selection_resources_preview_bulk_and_pin_protection"] = True
 
     # CSRF remains mandatory even for management's read-like POST operation.
@@ -258,40 +229,18 @@ def check_management(page, *, origin, database, initial_id, created_id, output, 
     page.screenshot(path=str(output / "workspace-charcoal.png"), animations="disabled")
     result["assertions"]["complete_appearance_controls_and_persistence"] = True
 
-    # Window-scoped bulk hide has both cancel and confirm paths; reopen never
-    # creates a replacement process.
-    page.locator(f'[role=tab][data-pane-id="{initial_id}"]').click()
-    active_tab_action("Hide other tabs")
+    # Bulk hide has both cancel and confirm paths; reopen never creates a replacement process.
+    manager(); select([created_id]); action("Hide")
     page.locator(".management-confirm").get_by_role("button", name="Cancel", exact=True).click()
     if any(database_row(database, item)["visible"] != 1 for item in ids):
         raise AssertionError("cancelled bulk hide changed tabs")
-    close()
-    active_tab_action("Hide other tabs")
-    page.locator(".management-confirm").get_by_role("button", name="Confirm", exact=True).click()
-    wait_until(lambda: database_row(database, created_id)["visible"] == 0, timeout=10, detail="hide other tabs")
-    page.wait_for_function("() => document.querySelector('.management-notice')?.textContent === 'Changes saved.'")
-    close()
-    manager(); select([created_id]); action("Reopen")
-    page.wait_for_function("() => document.querySelector('.management-notice')?.textContent === 'Changes saved.'")
-    if database_row(database, created_id)["last_pid"] != before[created_id]["last_pid"]:
-        raise AssertionError("bulk reopen changed the terminal process")
-    close()
-    page.wait_for_function("() => document.querySelectorAll('[role=tab]').length === 2")
-    right_id = page.locator('[role=tab]').nth(1).get_attribute("data-pane-id")
-    page.locator('[role=tab]').first.click()
-    active_tab_action("Hide tabs to the right")
-    page.locator(".management-confirm").get_by_role("button", name="Confirm", exact=True).click()
-    wait_until(lambda: database_row(database, right_id)["visible"] == 0, timeout=10, detail="hide right tabs")
-    page.wait_for_function("() => document.querySelector('.management-notice')?.textContent === 'Changes saved.'")
-    close()
-    manager(); select([right_id]); action("Reopen")
-    page.wait_for_function("() => document.querySelector('.management-notice')?.textContent === 'Changes saved.'")
-    select([created_id]); confirmed("Archive")
-    wait_until(lambda: database_row(database, created_id)["status"] == "archived", timeout=10, detail="archive tab")
+    confirmed("Hide")
+    wait_until(lambda: database_row(database, created_id)["visible"] == 0, timeout=10, detail="manager hide")
     select([created_id]); action("Reopen")
     page.wait_for_function("() => document.querySelector('.management-notice')?.textContent === 'Changes saved.'")
-    if database_row(database, created_id)["status"] != "running" or database_row(database, created_id)["last_pid"] != before[created_id]["last_pid"]:
-        raise AssertionError("unarchive did not preserve the live terminal")
+    wait_until(lambda: database_row(database, created_id)["visible"] == 1, timeout=10, detail="manager reopen")
+    if database_row(database, created_id)["last_pid"] != before[created_id]["last_pid"]:
+        raise AssertionError("bulk reopen changed the terminal process")
     select([created_id]); confirmed("Kill…")
     wait_until(lambda: database_row(database, created_id)["status"] == "stopped", timeout=10, detail="manager kill")
     from pathlib import Path
@@ -301,7 +250,7 @@ def check_management(page, *, origin, database, initial_id, created_id, output, 
     if database_row(database, initial_id) is None:
         raise AssertionError("remove touched an unselected tab")
     close()
-    result["assertions"]["bulk_hide_reopen_archive_kill_remove_and_cancel"] = True
+    result["assertions"]["bulk_hide_reopen_kill_remove_and_cancel"] = True
 
     # All destructive actions use only this fixture's isolated tmux server.
     fixture_ids = []

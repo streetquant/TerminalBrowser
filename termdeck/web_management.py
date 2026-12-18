@@ -344,6 +344,12 @@ def handle(store: SessionStore, request: object, *, backend=None):
     return {"ok": all(row["ok"] for row in results), "results": results}
 
 
+def display_name(row):
+    # Automatic names follow the working directory; the stored name is only a
+    # launch-time fallback and goes stale once the shell changes directory.
+    return directory_tab_name(row.cwd) if row.name_is_automatic else row.name
+
+
 def listing(store, request, *, backend=None):
     from .task_snapshot import task_snapshot_to_dicts
     query = text(request.get("query", ""), maximum=512, empty=True).casefold()
@@ -363,18 +369,19 @@ def listing(store, request, *, backend=None):
                (view == "all" or view == "history" and row.status in {"stopped", "archived"}
                 or view == "visible" and row.visible and row.status not in {"stopped", "archived"}
                 or view == "hidden" and not row.visible and row.status not in {"stopped", "archived"})
-               and (not query or query in f"{row.id} {row.name} {row.window_title} {row.tag} {row.command} {row.cwd}".casefold())]
+               and (not query or query in f"{row.id} {row.name} {display_name(row)} {row.window_title} {row.tag} {row.command} {row.cwd}".casefold())]
     metadata_keys = {"id": "id", "name": "name", "window": "window_title", "pinned": "pinned", "command": "command", "cwd": "cwd"}
     metric_keys = {"pid", "state", "health", "cpu_percent", "memory_bytes", "process_count", "runtime_seconds", "focus_key", "pause_key"}
     sort = request.get("sort", "")
     if not isinstance(sort, str) or sort not in {"", *metadata_keys, *metric_keys} or type(request.get("descending", False)) is not bool:
         raise ManagementError("Invalid sort")
     if sort in metadata_keys:
-        records.sort(key=lambda row: str(getattr(row, metadata_keys[sort])).casefold(), reverse=request.get("descending", False))
+        key = display_name if sort == "name" else lambda row: str(getattr(row, metadata_keys[sort]))
+        records.sort(key=lambda row: str(key(row)).casefold(), reverse=request.get("descending", False))
     page = records if sort in metric_keys else records[offset:offset + limit]
     items = task_snapshot_to_dicts(sampled_tasks(page, backend))
     for item, row in zip(items, page):
-        item.update(window_id=row.window_id, status=row.status)
+        item.update(window_id=row.window_id, status=row.status, name=display_name(row))
         # Bound long user commands/paths without dropping rows or identities.
         for key, value in list(item.items()):
             if isinstance(value, str):

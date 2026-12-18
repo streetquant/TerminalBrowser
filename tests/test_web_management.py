@@ -312,3 +312,19 @@ def test_move_sql_failure_rolls_back_every_tab(registry):
     with pytest.raises(sqlite3.IntegrityError, match="fixture move failure"):
         handle(store, {"operation": "move", "window_id": "two", "ids": [rows[0].id, rows[1].id], "sources": {rows[0].id: "one", rows[1].id: "one"}})
     assert all(store.get(row.id).window_id == "one" for row in rows)
+
+
+def test_listing_shows_directory_names_for_automatic_tabs_only(registry):
+    store, rows = registry
+    store.update(rows[0].id, name="stale", automatic_name=True, cwd="/work/project-a")
+    store.update(rows[1].id, name="Manual name", cwd="/work/project-b")
+    assert store.get(rows[0].id).automatic_name and not store.get(rows[1].id).automatic_name
+    backend = Mock(available=False)
+    result = handle(store, {"operation": "list", "view": "visible"}, backend=backend)
+    names = {row["id"]: row["name"] for row in result["rows"]}
+    assert names[rows[0].id] == "project-a"
+    assert names[rows[1].id] == "Manual name"
+    by_search = handle(store, {"operation": "list", "query": "project-a"}, backend=backend)
+    assert [row["id"] for row in by_search["rows"]] == [rows[0].id]
+    ordered = [row["name"] for row in handle(store, {"operation": "list", "sort": "name"}, backend=backend)["rows"]]
+    assert ordered == sorted(ordered, key=str.casefold)
