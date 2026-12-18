@@ -112,6 +112,8 @@ class Fixture:
                     self.pending.append((route, parts[0]))
                 else:
                     self.respond_snapshot(route, parts[0])
+            elif len(parts) == 4 and parts[1] == "panes" and parts[3] == "recording":
+                route.fulfill(status=404, json={"error": "no recording"})
             else:
                 assert parts[1] == "panes" and parts[3] == "tab", path
                 body = request.post_data_json
@@ -122,8 +124,8 @@ class Fixture:
         else:
             parts = path.removeprefix(BASE + "/").split("/")
             assert parts[0] in {"one", "two"}, path
-            scripts = ["terminal.js", "terminal-copy.js", "terminal-scroll.js", "client-files.js",
-                       "accounts.js", "codex-palette.js", "workspace-ui.js", "app.js"]
+            scripts = ["terminal.js", "terminal-copy.js", "terminal-scroll.js", "terminal-session.js",
+                       "client-files.js", "accounts.js", "codex-palette.js", "workspace-ui.js", "app.js"]
             route.fulfill(content_type="text/html", body=(
                 '<!doctype html><html><head><meta charset="utf-8"><title>Tab fixture</title>'
                 f'<link rel="stylesheet" href="{BASE}/assets/app.css">'
@@ -178,7 +180,7 @@ def main():
 
                 def rename_dialog():
                     page.locator(".workspace-actions summary").click()
-                    page.locator(".workspace-action-panel").get_by_role("button", name="Rename tab", exact=True).click()
+                    page.locator(".workspace-action-panel").get_by_role("button", name="Rename", exact=True).click()
                     return page.locator('#workspace-action-dialog input[name="rename"]')
 
                 def rename(value):
@@ -269,7 +271,7 @@ def main():
                 checks["reconnect_and_reload"] = True
 
                 page.locator(".workspace-actions summary").click()
-                page.get_by_role("button", name="Move tab to window…", exact=True).click()
+                page.get_by_role("button", name="Move to window…", exact=True).click()
                 page.get_by_label("Destination window", exact=True).select_option("two")
                 page.get_by_role("button", name="Move tabs", exact=True).click()
                 page.wait_for_url(ORIGIN + BASE + "/two/t/" + automatic)

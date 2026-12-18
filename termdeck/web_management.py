@@ -62,7 +62,10 @@ def identities(value, maximum=128):
 
 
 def visible(store, window_id):
-    return store.list(window_id=window_id, visible_only=True, include_stopped=False)
+    # Match web/crates/termdeck-web-state's visible pane order so duplicate
+    # tab_index rows resolve to the same expected sequence the browser sees.
+    rows = store.list(window_id=window_id, visible_only=True, include_stopped=False)
+    return sorted(rows, key=lambda row: (not row.pinned, row.tab_index, row.last_opened_at or "", row.id))
 
 
 def write_order(store, records):

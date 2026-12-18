@@ -148,6 +148,83 @@ impl OwnerPasswordStore {
         Ok(self.proof())
     }
 
+    pub fn replace_password(
+        &self,
+        password: &str,
+        updated_at_ms: u64,
+    ) -> Result<VerifiedOwnerPassword, PasswordError> {
+        validate_password_for_setup(password)?;
+        if updated_at_ms > i64::MAX as u64 {
+            return Err(PasswordError::InvalidTimestamp);
+        }
+        validate_secure_directory(&self.secure_directory).map_err(PasswordError::Auth)?;
+        match fs::symlink_metadata(&self.path) {
+            Ok(_) => {
+                let _existing = self.read_record()?;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(PasswordError::Io(error)),
+        }
+
+        let phc = hash_password(password)?;
+        let record = PasswordRecord {
+            host_id: self.host_id.clone(),
+            owner_id: self.owner_id.clone(),
+            phc,
+            created_at_ms: updated_at_ms,
+        };
+        let mut bytes = encode_record(&record)?;
+        let temp_path = unique_temp_password_path(&self.secure_directory)?;
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create_new(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        let mut file = match options.open(&temp_path) {
+            Ok(value) => value,
+            Err(error) => {
+                bytes.zeroize();
+                return Err(PasswordError::Io(error));
+            }
+        };
+        let descriptor_identity = match file.metadata().and_then(|meta| {
+            file_identity(&meta).map_err(|_| std::io::Error::other("password identity check failed"))
+        }) {
+            Ok(identity) => identity,
+            Err(error) => {
+                bytes.zeroize();
+                drop(file);
+                let _removed = fs::remove_file(&temp_path);
+                return Err(PasswordError::Io(error));
+            }
+        };
+        let write_result = (|| {
+            file.write_all(&bytes)?;
+            file.flush()?;
+            file.sync_all()?;
+            validate_password_file_security(&temp_path)?;
+            let path_identity = file_identity(&fs::symlink_metadata(&temp_path)?)?;
+            if descriptor_identity != path_identity {
+                return Err(PasswordError::InsecurePath(
+                    "temporary password file identity changed during rotation",
+                ));
+            }
+            Ok::<(), PasswordError>(())
+        })();
+        bytes.zeroize();
+        drop(file);
+        if let Err(error) = write_result {
+            remove_if_identity_matches(&temp_path, descriptor_identity);
+            return Err(error);
+        }
+        if let Err(error) = fs::rename(&temp_path, &self.path) {
+            remove_if_identity_matches(&temp_path, descriptor_identity);
+            return Err(PasswordError::Io(error));
+        }
+        sync_directory(&self.secure_directory).map_err(PasswordError::Auth)?;
+        let _record = self.read_record()?;
+        Ok(self.proof())
+    }
+
     pub fn verify(&self, password: &str) -> Result<VerifiedOwnerPassword, PasswordError> {
         let valid_shape = password_shape_is_valid(password);
         let record = match self.read_record() {
@@ -437,6 +514,10 @@ fn validate_password_file(path: &Path) -> Result<(), PasswordError> {
             "unexpected owner password filename",
         ));
     }
+    validate_password_file_security(path)
+}
+
+fn validate_password_file_security(path: &Path) -> Result<(), PasswordError> {
     let metadata = fs::symlink_metadata(path)?;
     if metadata.file_type().is_symlink() || !metadata.is_file() {
         return Err(PasswordError::InsecurePath(
@@ -467,6 +548,18 @@ fn validate_password_file(path: &Path) -> Result<(), PasswordError> {
         }
     }
     Ok(())
+}
+
+fn unique_temp_password_path(secure_directory: &Path) -> Result<PathBuf, PasswordError> {
+    let mut suffix = [0_u8; 8];
+    fill(&mut suffix).map_err(|_| PasswordError::RandomUnavailable)?;
+    let mut hex = String::with_capacity(16);
+    for byte in suffix {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    suffix.zeroize();
+    Ok(secure_directory.join(format!(".{OWNER_PASSWORD_FILENAME}.{hex}.tmp")))
 }
 
 fn remove_if_identity_matches(path: &Path, expected: FileIdentity) {
@@ -807,5 +900,63 @@ mod tests {
             store.configure_once("replacement password", 2),
             Err(PasswordError::CorruptFile(_))
         ));
+    }
+
+    #[test]
+    fn replace_password_rotates_atomically_and_rejects_old_or_invalid_passwords() {
+        let directory = TestDirectory::new("rotate");
+        let store = password_store(&directory);
+        let initial = "initial secure password";
+        let rotated = "rotated-Pass#2026!";
+
+        assert!(store.replace_password(initial, 100).is_ok());
+        assert!(store.verify(initial).is_ok());
+
+        assert!(store.replace_password(rotated, 200).is_ok());
+        assert!(store.verify(rotated).is_ok());
+        assert!(matches!(
+            store.verify(initial),
+            Err(PasswordError::Unauthenticated)
+        ));
+
+        assert!(matches!(
+            store.replace_password("short", 300),
+            Err(PasswordError::InvalidPassword)
+        ));
+        assert!(matches!(
+            store.replace_password("bad\npassword", 300),
+            Err(PasswordError::InvalidPassword)
+        ));
+        assert!(store.verify(rotated).is_ok());
+
+        let bytes = fs::read(store.path())
+            .unwrap_or_else(|error| panic!("could not read rotated password record: {error}"));
+        assert!(
+            !bytes
+                .windows(rotated.len())
+                .any(|window| window == rotated.as_bytes())
+        );
+        #[cfg(unix)]
+        assert_eq!(
+            fs::metadata(store.path())
+                .unwrap_or_else(|error| panic!("could not inspect rotated password record: {error}"))
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        let leftover_temps = fs::read_dir(directory.path())
+            .unwrap_or_else(|error| panic!("could not read password directory: {error}"))
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
+            .count();
+        assert_eq!(leftover_temps, 0);
+
+        let wrong_host = OwnerPasswordStore::new(
+            directory.path(),
+            id(HostId::new("other-host")),
+            id(OwnerId::new("owner-test")),
+        );
+        assert!(matches!(wrong_host, Err(PasswordError::WrongHost)));
     }
 }

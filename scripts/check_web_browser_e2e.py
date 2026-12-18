@@ -593,7 +593,7 @@ def sqlite_row(database: Path, session_id: str) -> dict[str, Any] | None:
 
 def click_action(page: Page, label: str) -> None:
     page.locator("details.workspace-actions summary").click()
-    page.get_by_role("button", name=label, exact=True).click()
+    page.locator(".workspace-action-panel").get_by_role("button", name=label, exact=True).click()
 
 
 def main() -> None:
@@ -1198,9 +1198,11 @@ def main() -> None:
             checks["new_tab_csrf_and_cwd_denials"] = True
 
             page_one.locator('details.workspace-actions summary').click()
-            page_one.locator('.workspace-action-panel').get_by_role('button', name='Tab manager').click()
+            page_one.locator('.workspace-action-panel').get_by_role('button', name='All tabs', exact=True).click()
             manager_dialog = page_one.locator('#management-dialog')
             manager_dialog.wait_for(state='visible')
+            if manager_dialog.locator('#management-title').inner_text() != 'All tabs':
+                raise RuntimeError(f"unexpected manager heading: {manager_dialog.locator('#management-title').inner_text()}")
             manager_dialog.locator('#management-title').click()
             if not manager_dialog.is_visible():
                 raise RuntimeError('clicking inside the manager dismissed it')
@@ -1212,13 +1214,47 @@ def main() -> None:
             checks['manager_backdrop_dismissal'] = True
             page_one.locator('details.workspace-actions summary').click()
             panel = page_one.locator('.workspace-action-panel')
-            removed = {"Client files", "Codex accounts", "Move tab left", "Move tab right",
-                       "Hide other tabs", "Hide tabs to the right", "Launch Codex in directories"}
-            remaining = removed.intersection(panel.locator("button").all_text_contents())
-            if remaining:
-                raise RuntimeError(f"Unexpected workspace actions: {remaining}")
-            home_url = panel.get_by_role("link", name="All windows").evaluate("link => link.href")
+            visible_buttons = panel.evaluate("""el => [...el.querySelectorAll('button')]
+                .filter(item => getComputedStyle(item).display !== 'none')
+                .map(item => item.textContent)""")
+            expected_desktop = [
+                "Rename", "Pin", "Move to window…", "Pause process", "Hide (keep running)", "Kill process…",
+                "Find in terminal", "Show sidebar", "All tabs", "Settings",
+            ]
+            if visible_buttons != expected_desktop:
+                raise RuntimeError(f"Unexpected desktop menu buttons: {visible_buttons}")
+            if not panel.evaluate("el => el.scrollHeight <= el.clientHeight"):
+                raise RuntimeError("Desktop action menu scrolled unexpectedly")
+            if panel.locator(".workspace-menu-mobile-only").is_visible():
+                raise RuntimeError("All windows should stay hidden in desktop menu")
+            panel.screenshot(path=str(args.evidence / "menu-desktop-full.png"))
             page_one.locator('details.workspace-actions summary').click()
+            page_one.locator('.workspace-tab[data-pane-id="td-e2e-1"]').click(button="right")
+            tab_only_buttons = panel.evaluate("""el => [...el.querySelectorAll('button')]
+                .filter(item => getComputedStyle(item).display !== 'none')
+                .map(item => item.textContent)""")
+            if tab_only_buttons != expected_desktop[:6]:
+                raise RuntimeError(f"Unexpected tab-only context menu buttons: {tab_only_buttons}")
+            panel.screenshot(path=str(args.evidence / "menu-desktop-tab-only.png"))
+            page_one.keyboard.press("Escape")
+            page_one.set_viewport_size({"width": 390, "height": 760})
+            page_one.locator('details.workspace-actions summary').click()
+            mobile_all_windows = panel.get_by_role("link", name="All windows", exact=True)
+            mobile_all_windows.wait_for(state="visible")
+            if not panel.evaluate("el => el.scrollHeight <= el.clientHeight"):
+                raise RuntimeError("Mobile 390x760 action menu scrolled unexpectedly")
+            panel.screenshot(path=str(args.evidence / "menu-mobile-390x760.png"))
+            page_one.keyboard.press("Escape")
+            page_one.set_viewport_size({"width": 1280, "height": 800})
+            click_action(page_one, "Show sidebar")
+            page_one.locator(".workspace-sidebar").wait_for(state="visible")
+            page_one.locator('details.workspace-actions summary').click()
+            panel.get_by_role("button", name="Hide sidebar", exact=True).click()
+            page_one.locator(".workspace-sidebar").wait_for(state="hidden")
+            page_one.locator('details.workspace-actions summary').click()
+            panel.get_by_role("button", name="Show sidebar", exact=True).wait_for(state="visible")
+            page_one.keyboard.press("Escape")
+            home_url = page_one.locator("a.workspace-home").evaluate("link => link.href")
             home = page_one.context.new_page()
             try:
                 home.goto(home_url)
@@ -1234,7 +1270,7 @@ def main() -> None:
                 home.close()
             checks['client_files_backdrop_dismissal'] = True
 
-            click_action(page_one, "Rename tab")
+            click_action(page_one, "Rename")
             action_dialog = page_one.locator("#workspace-action-dialog")
             action_dialog.wait_for(state="visible")
             action_dialog.locator('input[name="rename"]').fill("Renamed browser tab")
@@ -1247,14 +1283,14 @@ def main() -> None:
             )
             checks["rename_tab"] = True
 
-            click_action(page_one, "Pause")
+            click_action(page_one, "Pause process")
             wait_until(
                 lambda: (sqlite_row(database, "td-e2e-1") or {}).get("status") == "paused",
                 10,
                 "paused tab in registry",
             )
             checks["pause_tab"] = True
-            click_action(page_one, "Resume")
+            click_action(page_one, "Resume process")
             wait_until(
                 lambda: (sqlite_row(database, "td-e2e-1") or {}).get("status") == "running",
                 10,
@@ -1280,7 +1316,7 @@ def main() -> None:
             if not hidden_row:
                 raise RuntimeError("browser lifecycle tab vanished before hide")
             hidden_tmux = hidden_row["tmux_name"]
-            click_action(page_one, "Hide tab")
+            click_action(page_one, "Hide (keep running)")
             wait_until(
                 lambda: (sqlite_row(database, "td-e2e-1") or {}).get("visible") == 0,
                 10,

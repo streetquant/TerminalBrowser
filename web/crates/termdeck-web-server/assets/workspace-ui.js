@@ -44,7 +44,7 @@ window.T1000UI = (() => {
     document.documentElement.style.setProperty("--td-ui-font", settings.uiFont || 'Cantarell, "Noto Sans", system-ui, sans-serif');
   }
   function attachWorkspace({ root, toolbar, menu, getPanes, selectPane, getTerminal, newTab, runAction, loadHidden, restoreHidden, getWindow, refresh, snapshot, appPath }) {
-    const management = window.T1000Management.workspace({root, toolbar, menu, getWindow, refresh, getTerminal});
+    const management = window.T1000Management.workspace({root, toolbar, menu, getWindow, refresh, getTerminal, openHiddenTabs: () => hiddenTabs()});
     const modal = element("dialog", "workspace-dialog workspace-tools-dialog");
     modal.id = "workspace-tools-dialog";
     const content = element("div", "workspace-tools-content");
@@ -90,7 +90,7 @@ window.T1000UI = (() => {
     let sidebarMatches = [], sidebarLookup = new Map(), sidebarDetailSignature = "";
     const sidebarChrome = window.T1000TabChrome(sidebarList, {
       sidebar: true, selectPane, runAction,
-      openMenu: () => { menu.open = true; menu.querySelector("summary").focus(); },
+      openMenu: () => { menu.dataset.menuMode = "tab"; menu.open = true; menu.querySelector("summary").focus(); },
     });
     shell.dataset.sidebarSide = "right";
     let sidebarWidth = 280;
@@ -111,10 +111,16 @@ window.T1000UI = (() => {
       try { localStorage.setItem("t1000.layout", JSON.stringify({ tabsPane: !sidebar.hidden, side: shell.dataset.sidebarSide, width: Math.round(sidebarWidth) })); }
       catch (_) { /* The pane still works without persistent browser storage. */ }
     }
+    const sidebarButtons = [];
+    function syncSidebarButtons() {
+      const label = sidebar.hidden ? "Show sidebar" : "Hide sidebar";
+      for (const item of sidebarButtons) item.textContent = label;
+    }
     function toggleSidebar(show = sidebar.hidden) {
       menu.open = false;
       sidebar.hidden = !show;
       shell.dataset.sidebar = show ? "open" : "closed";
+      syncSidebarButtons();
       saveLayout();
       updateTabs(getPanes(), selectedId);
       if (show) sidebarSearch.focus();
@@ -181,15 +187,17 @@ window.T1000UI = (() => {
         (event.shiftKey ? controls.at(-1) : controls[0]).focus();
       }
     });
-    function open(title) {
-      if (root.querySelector("dialog[open]")) return false;
-      opener = menu.open ? menu.querySelector("summary") : document.activeElement;
-      returnToTerminal = false;
+    function open(title, replace = false) {
+      if (!replace && root.querySelector("dialog[open]")) return false;
+      if (!modal.open) {
+        opener = menu.open ? menu.querySelector("summary") : document.activeElement;
+        returnToTerminal = false;
+        menu.open = false;
+        modal.showModal();
+      }
       generation += 1;
-      menu.open = false;
       heading.textContent = title;
       body.replaceChildren();
-      modal.showModal();
       return true;
     }
     function searchTabs() {
@@ -317,8 +325,8 @@ window.T1000UI = (() => {
         if (modal.open && requestGeneration === generation) status.textContent = `Could not load hidden tabs. ${error.message}`;
       }
     }
-    function appearance() {
-      if (!open("Settings")) return;
+    function appearance(replace = false) {
+      if (!open("Settings", replace)) return;
       modal.onkeydown = null;
       const settings = preferences();
       const choices = window.TermDeckTerminal.appearanceOptions();
@@ -381,7 +389,7 @@ window.T1000UI = (() => {
           fontFamily: customFont.value.trim(), cursorColor: "", scrollback: Number(scrollback.value), chrome: chrome.value, density: density.value, uiFont: uiFont.value.trim(), uiScale: Number(scale.value), reduceMotion: motion.checked };
         getTerminal()?.setAppearance(next);
         applyChrome(next);
-        shell.dataset.sidebarSide = side.value; sidebar.hidden = !paneVisible.checked; shell.dataset.sidebar = sidebar.hidden ? "closed" : "open"; saveLayout(); updateTabs(getPanes(), selectedId);
+        shell.dataset.sidebarSide = side.value; sidebar.hidden = !paneVisible.checked; shell.dataset.sidebar = sidebar.hidden ? "closed" : "open"; syncSidebarButtons(); saveLayout(); updateTabs(getPanes(), selectedId);
         try {
           localStorage.setItem("t1000.appearance", JSON.stringify(next));
           status.textContent = `Applied here: ${selectionSummary()}. Saved in this browser.`;
@@ -394,7 +402,7 @@ window.T1000UI = (() => {
         size.value = "13"; cursor.value = "block";
         palette.value = "t1000"; font.value = "auto"; customFont.value = ""; color.value = ""; scrollback.value = "20000";
         chrome.value = "noir"; density.value = "compact"; uiFont.value = ""; scale.value = "1"; motion.checked = false; side.value = "right"; paneVisible.checked = false; apply();
-      }));
+      }), button("Keyboard shortcuts", () => shortcuts(true)));
       body.append(element("h3", "settings-section", "Desktop defaults"));
       const syncStatus = element("p", "subtle", "Browser preferences stay local unless you explicitly save desktop defaults. Existing desktop terminals are not restarted.");
       syncStatus.setAttribute("role", "status");
@@ -433,14 +441,15 @@ window.T1000UI = (() => {
       body.append(syncStatus, consentLabel, syncActions);
       size.focus();
     }
-    function shortcuts() {
-      if (!open("Keyboard shortcuts")) return;
+    function shortcuts(replace = false) {
+      if (!open("Keyboard shortcuts", replace)) return;
       modal.onkeydown = null;
       const table = element("dl", "workspace-shortcuts");
-      for (const [action, keys] of [["New tab", "Ctrl + Alt + T"], ["Search tabs", "Ctrl + Shift + K"], ["Launch Codex in directories", "Ctrl + Shift + P"], ["Find in terminal", "Ctrl + Shift + F"], ["Switch to tab 1–9", "Alt + 1–9"], ["Previous / next tab", "Ctrl + Page Up / Down"], ["Rename tab", "Double-click tab"], ["Tab actions", "Right-click tab"], ["Close menu or dialog", "Escape"]]) {
+      for (const [action, keys] of [["New tab", "Ctrl + Alt + T"], ["Search tabs", "Ctrl + Shift + K"], ["Launch Codex in directories", "Ctrl + Shift + P"], ["Find in terminal", "Ctrl + Shift + F"], ["Switch to tab 1–9", "Alt + 1–9"], ["Previous / next tab", "Ctrl + Page Up / Down"], ["Rename tab", "Double-click tab"], ["Tab menu", "Right-click tab"], ["Close menu or dialog", "Escape"]]) {
         table.append(element("dt", "", action), element("dd", "", keys));
       }
       body.append(table, element("p", "subtle", "Other keys are sent to the terminal. Browser-reserved shortcuts may vary by operating system."));
+      if (replace) body.append(button("Back to settings", () => appearance(true)));
       close.focus();
     }
     const searchButton = button("⌕", () => searchTabs());
@@ -448,7 +457,6 @@ window.T1000UI = (() => {
     searchButton.title = "Search tabs (Ctrl+Shift+K)";
     searchButton.setAttribute("aria-label", "Search tabs");
     toolbar.append(searchButton);
-    const handlers = [["Show/hide Tabs pane", () => toggleSidebar()], ["Search tabs", searchTabs], ["Hidden tabs", hiddenTabs], ["Find in terminal", find], ["Keyboard shortcuts", shortcuts]];
     window.addEventListener("keydown", event => {
       if (event.defaultPrevented || !event.ctrlKey || !event.shiftKey || event.altKey || event.metaKey || root.querySelector("dialog[open]")) return;
       const action = { k: searchTabs, p: commandPalette, f: find }[event.key.toLowerCase()];
@@ -456,7 +464,19 @@ window.T1000UI = (() => {
     }, true);
     return {
       updateTabs,
-      menuItems: () => [button("Settings · themes and fonts", appearance), ...management.menuItems(), ...handlers.map(([name, action]) => button(name, action))],
+      tabMenuItems: () => management.tabMenuItems(),
+      menuItems: () => {
+        const sidebarToggle = button(sidebar.hidden ? "Show sidebar" : "Hide sidebar", () => toggleSidebar());
+        sidebarToggle.className = "workspace-menu-window";
+        sidebarButtons.push(sidebarToggle);
+        const item = (name, action) => { const node = button(name, action); node.className = "workspace-menu-window"; return node; };
+        return [
+          item("Find in terminal", find),
+          sidebarToggle,
+          management.managerMenuItem(),
+          item("Settings", () => appearance()),
+        ];
+      },
       isOpen: () => modal.open,
     };
   }
@@ -464,7 +484,7 @@ window.T1000UI = (() => {
 })();
 
 window.T1000Management = (() => {
-  let api, workspace, dialog, body, heading, notice, opener, busy = false, dialogGeneration = 0;
+  let api, workspace, dialog, body, heading, notice, opener, busy = false, reordering = false, dialogGeneration = 0;
   const el = (tag, cls = "", value) => {
     const node = document.createElement(tag); node.className = cls;
     if (value !== undefined) node.textContent = String(value);
@@ -682,21 +702,27 @@ window.T1000Management = (() => {
     const active = api.root.querySelector('[role="tab"][aria-selected="true"]')?.dataset.paneId;
     return win.panes.filter(pane => pane.id === active).map(pane => ({...pane, id: pane.sessionId || pane.id, name: pane.title, window_id: win.id}));
   }
-  async function reorder(from, to) {
+  async function reorder(from, to, side = "") {
     const win = workspace.getWindow();
-    if (!win || from === to || busy) return;
-    const panes = win.panes, source = panes.findIndex(pane => pane.id === from), target = panes.findIndex(pane => pane.id === to);
-    if (source < 0 || target < 0) return;
-    if (panes[source].pinned !== panes[target].pinned) throw new Error("Pinned tabs stay together. Unpin the tab before moving it across the pin boundary.");
-    const expected = panes.map(pane => pane.sessionId || pane.id), ids = [...expected];
-    ids.splice(target, 0, ids.splice(source, 1)[0]);
-    await run({operation: "reorder", window_id: win.id, ids, expected});
-    for (let attempt = 0; attempt < 20; attempt++) {
-      await workspace.refresh();
-      if (workspace.getWindow()?.panes.map(pane => pane.sessionId || pane.id).join("\n") === ids.join("\n")) return;
-      await new Promise(resolve => setTimeout(resolve, 100));
-    }
-    throw new Error("Order saved, but live refresh has not caught up yet.");
+    if (!win || from === to || busy || reordering) return;
+    const panes = win.panes, src = panes.findIndex(p => p.id === from), dst = panes.findIndex(p => p.id === to);
+    if (src < 0 || dst < 0) return;
+    if (panes[src].pinned !== panes[dst].pinned) throw new Error("Pinned tabs stay together. Unpin the tab before moving it across the pin boundary.");
+    const expected = panes.map(p => p.sessionId || p.id), ids = [...expected];
+    let at = side === "after" ? dst + 1 : dst;
+    if (side && src < at) at -= 1;
+    if (at === src) return;
+    ids.splice(at, 0, ids.splice(src, 1)[0]);
+    reordering = true;
+    try {
+      await run({operation: "reorder", window_id: win.id, ids, expected});
+      for (let i = 0; i < 30; i++) {
+        await workspace.refresh(true);
+        if (workspace.getWindow()?.panes.map(p => p.sessionId || p.id).join("\n") === ids.join("\n")) return;
+        await new Promise(r => setTimeout(r, 100));
+      }
+      throw new Error("Order saved, but live refresh has not caught up yet.");
+    } finally { reordering = false; }
   }
   async function shiftTab(delta) {
     const win = workspace.getWindow(), active = activeRows()[0];
@@ -762,7 +788,7 @@ window.T1000Management = (() => {
     } finally { busy = false; dialog.removeAttribute("aria-busy"); }
   }
   async function manager() {
-    if (!open("Tab manager", true)) return;
+    if (!open("All tabs", true)) return;
     const filters = el("div", "manager-filters");
     const search = el("input"); search.type = "search"; search.placeholder = "Search name, window, command or directory"; search.setAttribute("aria-label", "Search manager");
     const view = selector([["all", "All tabs"], ["visible", "Visible tabs"], ["hidden", "Hidden tabs"], ["history", "Stopped / archived"]]); view.setAttribute("aria-label", "Manager view");
@@ -770,6 +796,9 @@ window.T1000Management = (() => {
     const live = el("input"); live.type = "checkbox"; live.checked = true;
     const liveLabel = el("label", "workspace-check"); liveLabel.append(live, el("span", "", "Live updates"));
     filters.append(search, view, scope, button("Refresh", () => load()), liveLabel);
+    if (workspace?.openHiddenTabs) {
+      filters.append(button("Hidden tabs", () => { dialog.close(); workspace.openHiddenTabs(); }));
+    }
     if (workspace && activeRows().length) {
       const current = el("details", "manager-active-actions");
       current.append(el("summary", "", "Active tab actions"),
@@ -859,7 +888,7 @@ window.T1000Management = (() => {
       let data;
       try { data = await request({operation: "list", query: search.value, view: view.value, offset, limit: 100, sort, descending, ...(scope.value ? {window_id: scope.value} : {})}); }
       finally { if (generation === sequence) { loading = false; updateSelection(); } }
-      if (generation !== sequence || !dialog.open || heading.textContent !== "Tab manager") return;
+      if (generation !== sequence || !dialog.open || heading.textContent !== "All tabs") return;
       if (data.total && offset >= data.total) { offset = 0; return load(); }
       const focused = document.activeElement?.closest("tr")?.dataset.sessionId;
       rows = data.rows; total = data.total;
@@ -873,7 +902,7 @@ window.T1000Management = (() => {
     view.addEventListener("change", reload); scope.addEventListener("change", reload);
     body.append(filters, count, actions, tableBox, footer, preview, composer); await load(); search.focus();
     const tick = async () => {
-      if (!dialog.open || heading.textContent !== "Tab manager" || !filters.isConnected) return;
+      if (!dialog.open || heading.textContent !== "All tabs" || !filters.isConnected) return;
       try { await load(true); } catch (error) { report(error.message); }
       timer = setTimeout(tick, 5000);
     };
@@ -900,26 +929,71 @@ window.T1000Management = (() => {
   function accounts() { if (open("Codex accounts", true)) window.T1000Accounts.mount(body, request); }
   function attachWorkspace(value) {
     workspace = value;
-    const managerButton = button("▤", manager, "workspace-tool-button"); managerButton.title = "Tab manager"; managerButton.setAttribute("aria-label", "Tab manager"); value.toolbar.append(managerButton);
+    const managerButton = button("▤", manager, "workspace-tool-button"); managerButton.title = "All tabs"; managerButton.setAttribute("aria-label", "All tabs"); value.toolbar.append(managerButton);
     const title = value.root.querySelector(".workspace-title"); title.tabIndex = 0; title.setAttribute("role", "button"); title.title = "Rename window"; title.setAttribute("aria-label", "Rename window");
     title.addEventListener("click", () => nameWindow(true)); title.addEventListener("keydown", event => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); nameWindow(true); } });
-    const bar = value.root.querySelector(".workspace-tabbar"); let dragged = "";
-    const decorate = () => { for (const tab of bar.querySelectorAll('[role="tab"]')) { tab.draggable = true; tab.title += tab.title.includes("Drag to reorder") ? "" : "\nDrag to reorder · Ctrl+Shift+Page Up/Down"; } };
+    const bar = value.root.querySelector(".workspace-tabbar"), sel = ".workspace-tab[data-pane-id]";
+    let dragged = "", dragNode = null, dropNode = null, noDrag = false;
+    const clearDrop = () => { if (dropNode) { delete dropNode.dataset.dropSide; dropNode = null; } };
+    const clearDrag = () => { clearDrop(); dragNode?.classList.remove("workspace-tab-dragging"); dragNode = null; dragged = ""; noDrag = false; };
+    const decorate = () => {
+      for (const t of bar.querySelectorAll(sel)) {
+        t.draggable = true;
+        if (!t.title.includes("Drag to reorder")) t.title = `${t.title ? `${t.title}\n` : ""}Drag to reorder · Ctrl+Shift+Page Up/Down`;
+        const c = t.querySelector(".workspace-tab-close"); if (c) c.draggable = false;
+      }
+    };
+    const resolveDrop = e => {
+      const tabs = [...bar.querySelectorAll(sel)], src = tabs.findIndex(t => t.dataset.paneId === dragged);
+      if (src < 0) return null;
+      const hit = e.target instanceof Element ? e.target.closest(sel) : null;
+      if (hit && bar.contains(hit)) {
+        const id = hit.dataset.paneId; if (!id || id === dragged) return null;
+        const dst = tabs.indexOf(hit), r = hit.getBoundingClientRect();
+        return {tab: hit, id, side: dst === src + 1 ? "after" : dst === src - 1 ? "before" : e.clientX >= r.left + r.width / 2 ? "after" : "before"};
+      }
+      for (const t of tabs) {
+        const r = t.getBoundingClientRect();
+        if (e.clientX < r.left + r.width / 2) return t.dataset.paneId === dragged ? null : {tab: t, id: t.dataset.paneId, side: "before"};
+      }
+      const last = tabs.at(-1);
+      return last && last.dataset.paneId !== dragged ? {tab: last, id: last.dataset.paneId, side: "after"} : null;
+    };
     new MutationObserver(decorate).observe(bar, {childList: true}); decorate();
     const error = error => { if (open("Tab action")) report(error.message); };
-    bar.addEventListener("dragstart", event => { dragged = event.target.closest('[role="tab"]')?.dataset.paneId || ""; if (dragged) { event.dataTransfer.effectAllowed = "move"; event.dataTransfer.setData("text/plain", dragged); } });
-    bar.addEventListener("dragover", event => { if (dragged && event.target.closest('[role="tab"]')) { event.preventDefault(); event.dataTransfer.dropEffect = "move"; } });
-    bar.addEventListener("drop", event => { if (!dragged) return; event.preventDefault(); const target = event.target.closest('[role="tab"]')?.dataset.paneId; const from = dragged; dragged = ""; if (target) reorder(from, target).catch(error); });
-    bar.addEventListener("dragend", () => { dragged = ""; });
+    bar.addEventListener("pointerdown", e => { noDrag = Boolean(e.target instanceof Element && e.target.closest(".workspace-tab-close")); });
+    bar.addEventListener("pointerup", () => { noDrag = false; });
+    bar.addEventListener("dragstart", e => {
+      if (noDrag || reordering || busy || (e.target instanceof Element && e.target.closest(".workspace-tab-close"))) { e.preventDefault(); noDrag = false; return; }
+      const t = e.target instanceof Element ? e.target.closest(sel) : null; dragged = t?.dataset.paneId || "";
+      if (dragged) { dragNode = t; t.classList.add("workspace-tab-dragging"); e.dataTransfer.effectAllowed = "move"; e.dataTransfer.setData("text/plain", dragged); }
+    });
+    bar.addEventListener("dragover", e => {
+      if (!dragged) return;
+      e.preventDefault(); e.dataTransfer.dropEffect = "move";
+      const b = bar.getBoundingClientRect();
+      if (e.clientX < b.left + 48) bar.scrollBy({left: -24, behavior: "auto"}); else if (e.clientX > b.right - 48) bar.scrollBy({left: 24, behavior: "auto"});
+      const res = resolveDrop(e);
+      if (res) { if (dropNode && dropNode !== res.tab) delete dropNode.dataset.dropSide; dropNode = res.tab; dropNode.dataset.dropSide = res.side; } else clearDrop();
+    });
+    bar.addEventListener("dragleave", e => { if (!e.relatedTarget || !bar.contains(e.relatedTarget)) clearDrop(); });
+    bar.addEventListener("drop", e => {
+      if (!dragged) return;
+      e.preventDefault(); const from = dragged, res = resolveDrop(e); clearDrag();
+      if (res && res.id !== from) reorder(from, res.id, res.side).catch(error);
+    });
+    bar.addEventListener("dragend", clearDrag);
     window.addEventListener("keydown", event => { if (!event.ctrlKey || !event.shiftKey || !["PageUp", "PageDown"].includes(event.key) || document.querySelector("dialog[open]")) return; event.preventDefault(); event.stopImmediatePropagation(); shiftTab(event.key === "PageUp" ? -1 : 1).catch(error); }, true);
-    const handlers = [
-      ["New window", () => nameWindow()],
-      ["Rename window", () => nameWindow(true)],
-      ["Kill window permanently…", () => killWindow(workspace?.getWindow()?.id)],
-      ["Tab manager", manager],
-      ["Move tab to window…", () => moveTabs(activeRows())],
-    ];
-    return {menuItems: () => handlers.map(([name, handler]) => button(name, handler))};
+    const moveButton = () => {
+      const item = button("Move to window…", () => moveTabs(activeRows()));
+      item.dataset.requiresTab = "1";
+      return item;
+    };
+    return {
+      managerMenuItem: () => button("All tabs", manager, "workspace-menu-window"),
+      tabMenuItems: () => [moveButton()],
+      menuItems: () => [],
+    };
   }
   return {configure, home, workspace: attachWorkspace, killWindow, appearance: data => request({operation: "appearance", ...data})};
 })();

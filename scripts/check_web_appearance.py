@@ -36,7 +36,7 @@ def attach(page):
             appPath: path => '/t1000' + path,
         });
         const panel = document.querySelector('#menu .workspace-action-panel');
-        panel.append(Object.assign(document.createElement('a'), {textContent:'All windows'}), ...tools.menuItems());
+        panel.append(...tools.tabMenuItems(), ...tools.menuItems(), Object.assign(document.createElement('a'), {textContent:'All windows', className:'workspace-action-link workspace-menu-window workspace-menu-mobile-only'}));
         tools.updateTabs([{id:'one',title:'one',cwd:'/home/arch',status:'running'}], 'one');
     }""")
 
@@ -94,11 +94,8 @@ def main():
             attach(page)
             assert state(page)["blink"] is False
             menu_names = page.locator("#menu button").all_text_contents()
-            assert menu_names.count("Settings · themes and fonts") == 1, menu_names
             assert menu_names == [
-                "Settings · themes and fonts", "New window", "Rename window", "Kill window permanently…",
-                "Tab manager", "Move tab to window…", "Show/hide Tabs pane", "Search tabs",
-                "Hidden tabs", "Find in terminal", "Keyboard shortcuts",
+                "Move to window…", "Find in terminal", "Show sidebar", "All tabs", "Settings",
             ], menu_names
             home_names = page.evaluate("""() => {
                 const header = document.createElement('header');
@@ -106,22 +103,25 @@ def main():
                 return [...header.querySelectorAll('button')].map(button => button.textContent);
             }""")
             assert "Codex accounts" in home_names and "Client files" in home_names, home_names
-            assert not any(name == "Terminal appearance" or name == "Settings" for name in menu_names), menu_names
+            assert not any(name in {"Terminal appearance", "Settings · themes and fonts"} for name in menu_names), menu_names
             page.locator("#menu summary").focus()
             page.keyboard.press("Enter")
             assert page.evaluate("""() => {
                 const panel = document.querySelector('#menu .workspace-action-panel');
                 const settings = [...panel.querySelectorAll('button')]
-                    .find(item => item.textContent === 'Settings · themes and fonts');
+                    .find(item => item.textContent === 'Settings');
                 const panelRect = panel.getBoundingClientRect();
                 const itemRect = settings.getBoundingClientRect();
-                return panel.scrollTop === 0 && itemRect.top >= panelRect.top
-                    && itemRect.bottom <= Math.min(panelRect.bottom, innerHeight)
-                    && settings.previousElementSibling?.textContent === 'All windows';
-            }"""), "Settings is outside the initial visible menu viewport"
+                return panel.scrollTop === 0 && panel.scrollHeight <= panel.clientHeight
+                    && itemRect.top >= panelRect.top
+                    && itemRect.bottom <= Math.min(panelRect.bottom, innerHeight);
+            }"""), "Settings is outside the initial visible menu viewport or menu scrolls"
             if evidence_dir:
                 page.screenshot(path=str(evidence_dir / "settings-menu-desktop.png"))
-            page.get_by_role("button", name="Settings · themes and fonts").click()
+            page.get_by_role("button", name="Settings", exact=True).click()
+            page.get_by_role("button", name="Keyboard shortcuts", exact=True).click()
+            page.get_by_text("Ctrl + Alt + T", exact=True).wait_for()
+            page.get_by_role("button", name="Back to settings", exact=True).click()
             assert "Current here:" in page.get_by_role("status").first.inner_text()
             page.get_by_label("Terminal text size (px)").fill("24")
             page.get_by_label("Terminal text size (px)").dispatch_event("change")
@@ -190,14 +190,14 @@ def main():
             assert page.evaluate("""() => {
                 const panel = document.querySelector('#menu .workspace-action-panel');
                 const settings = [...panel.querySelectorAll('button')]
-                    .find(item => item.textContent === 'Settings · themes and fonts');
-                return panel.scrollTop === 0
+                    .find(item => item.textContent === 'Settings');
+                return panel.scrollTop === 0 && panel.scrollHeight <= panel.clientHeight
                     && settings.getBoundingClientRect().bottom <= Math.min(
                         panel.getBoundingClientRect().bottom, innerHeight);
             }"""), "Settings is outside the compact visible menu viewport"
             if evidence_dir:
                 page.screenshot(path=str(evidence_dir / "settings-menu-compact.png"))
-            page.get_by_role("button", name="Settings · themes and fonts").click()
+            page.get_by_role("button", name="Settings", exact=True).click()
             assert "Warm paper" in page.get_by_role("status").first.inner_text()
             assert "Liberation Sans" in page.get_by_role("status").first.inner_text()
             page.get_by_role("button", name="Reset to defaults").click()

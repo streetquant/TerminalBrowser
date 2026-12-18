@@ -74,6 +74,9 @@ def main():
                 tools.updateTabs([{id: 'current', title: 'current', cwd: '/projects', status: 'running'}], 'current');
             }""")
             assert "Launch Codex in directories" not in page.locator("#menu button").all_text_contents()
+            assert page.locator("#menu button").all_text_contents() == [
+                "Find in terminal", "Show sidebar", "All tabs", "Settings",
+            ]
             page.keyboard.press("Control+Shift+p")
             picker = page.get_by_role("combobox", name="Directory")
             picker.wait_for()

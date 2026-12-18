@@ -16,8 +16,8 @@ def check_management(page, *, origin, database, initial_id, created_id, output, 
     dialog = page.locator("#management-dialog")
 
     def manager():
-        click_action(page, "Tab manager")
-        dialog.get_by_role("heading", name="Tab manager", exact=True).wait_for()
+        click_action(page, "All tabs")
+        dialog.get_by_role("heading", name="All tabs", exact=True).wait_for()
         dialog.locator("tbody tr").first.wait_for()
 
     def active_tab_action(label):
@@ -188,9 +188,21 @@ def check_management(page, *, origin, database, initial_id, created_id, output, 
     page.locator(f'[role=tab][data-pane-id="{first_id}"]').click()
     page.keyboard.press("Control+Shift+PageUp")
     wait_until(lambda: database_row(database, first_id)["tab_index"] < database_row(database, second_id)["tab_index"], timeout=10, detail="keyboard tab reorder")
+    page.wait_for_function("id => document.querySelectorAll('[role=tab]')[0]?.dataset.paneId === id", arg=first_id)
+    # Dropping onto a tab's close button area or the empty right end of the tabbar must still reorder.
+    page.locator(f'.workspace-tab[data-pane-id="{first_id}"]').drag_to(page.locator(f'.workspace-tab[data-pane-id="{second_id}"] .workspace-tab-close'))
+    wait_until(lambda: database_row(database, first_id)["tab_index"] > database_row(database, second_id)["tab_index"], timeout=10, detail="drag onto close-button target")
+    page.wait_for_function("id => document.querySelectorAll('[role=tab]')[0]?.dataset.paneId === id", arg=second_id)
+    tabbar_box = page.locator(".workspace-tabbar").bounding_box()
+    page.locator(f'.workspace-tab[data-pane-id="{second_id}"]').drag_to(
+        page.locator(".workspace-tabbar"),
+        target_position={"x": max(10, tabbar_box["width"] - 20), "y": tabbar_box["height"] / 2},
+    )
+    wait_until(lambda: database_row(database, first_id)["tab_index"] < database_row(database, second_id)["tab_index"], timeout=10, detail="drag onto empty tabbar end")
+    page.wait_for_function("id => document.querySelectorAll('[role=tab]')[0]?.dataset.paneId === id", arg=first_id)
     result["assertions"]["drag_and_keyboard_reorder_persist"] = True
 
-    click_action(page, "Settings · themes and fonts")
+    click_action(page, "Settings")
     settings = page.locator("#workspace-tools-dialog")
     settings.get_by_label("Interface theme", exact=True).select_option("light")
     settings.get_by_label("Density", exact=True).select_option("comfortable")
@@ -225,7 +237,7 @@ def check_management(page, *, origin, database, initial_id, created_id, output, 
     if saved["chrome"] != "light" or saved["scrollback"] != 30000 or saved["cursorColor"] != "" or saved["uiScale"] != 1.15:
         raise AssertionError(f"settings did not persist: {saved}")
     for width, height, scale, theme in [(1440, 900, 1.75, 'light'), (390, 760, 1, 'noir'), (320, 568, 1.75, 'dark')]:
-        click_action(page, "Settings · themes and fonts")
+        click_action(page, "Settings")
         settings.get_by_label("Interface scale", exact=True).fill(str(scale))
         settings.get_by_label("Interface scale", exact=True).press("Tab")
         settings.get_by_label("Interface theme", exact=True).select_option(theme)
@@ -240,7 +252,7 @@ def check_management(page, *, origin, database, initial_id, created_id, output, 
         page.screenshot(path=str(output / f"workspace-{theme}-{width}-scale-{scale}.png"))
         page.set_viewport_size({"width": 1440, "height": 900})
     result["assertions"]["responsive_chrome_and_maximum_interface_scale"] = True
-    click_action(page, "Settings · themes and fonts")
+    click_action(page, "Settings")
     settings.get_by_role("button", name="Reset to defaults", exact=True).click()
     settings.get_by_role("button", name="Close", exact=True).click()
     page.screenshot(path=str(output / "workspace-charcoal.png"), animations="disabled")
@@ -293,7 +305,7 @@ def check_management(page, *, origin, database, initial_id, created_id, output, 
 
     # All destructive actions use only this fixture's isolated tmux server.
     fixture_ids = []
-    for name in ("Kill fixture one", "Kill fixture two"):
+    for name in ("Kill fixture one", "Kill fixture two", "Kill fixture three"):
         created = run_json([str(t1000), "new", "--db", str(database), "--cwd", str(run_root),
                             "--window-id", "win-kill-fixture", "--window-title", "Kill fixture",
                             "--name", name, "--command", "sleep 120"], env=base_env, timeout=40)
@@ -302,6 +314,27 @@ def check_management(page, *, origin, database, initial_id, created_id, output, 
     fixture_pids = [database_row(database, item)["last_pid"] for item in fixture_ids]
     kill_page = page.context.new_page()
     try:
+        kill_page.goto(origin + "/")
+        entry = kill_page.locator(".window-list-entry").filter(has_text="Kill fixture")
+        entry.locator("a.window-list-row").click()
+        kill_page.wait_for_function("() => document.querySelectorAll('.workspace-tab[data-pane-id]').length === 3")
+        def tab_order():
+            return kill_page.evaluate("[...document.querySelectorAll('.workspace-tab[data-pane-id]')].map(n => n.dataset.paneId)")
+        t0, t1, t2 = tab_order()
+        t2_box = kill_page.locator(f'.workspace-tab[data-pane-id="{t2}"]').bounding_box()
+        # Non-adjacent drop onto right half of last tab -> [t1, t2, t0]
+        kill_page.locator(f'.workspace-tab[data-pane-id="{t0}"]').drag_to(
+            kill_page.locator(f'.workspace-tab[data-pane-id="{t2}"]'),
+            target_position={"x": t2_box["width"] * 0.8, "y": t2_box["height"] / 2},
+        )
+        kill_page.wait_for_function("want => [...document.querySelectorAll('.workspace-tab[data-pane-id]')].map(n => n.dataset.paneId).join(',') === want", arg=f"{t1},{t2},{t0}")
+        # Non-adjacent drop onto left half of first tab -> [t0, t1, t2]
+        t1_box = kill_page.locator(f'.workspace-tab[data-pane-id="{t1}"]').bounding_box()
+        kill_page.locator(f'.workspace-tab[data-pane-id="{t0}"]').drag_to(
+            kill_page.locator(f'.workspace-tab[data-pane-id="{t1}"]'),
+            target_position={"x": t1_box["width"] * 0.2, "y": t1_box["height"] / 2},
+        )
+        kill_page.wait_for_function("want => [...document.querySelectorAll('.workspace-tab[data-pane-id]')].map(n => n.dataset.paneId).join(',') === want", arg=f"{t0},{t1},{t2}")
         kill_page.goto(origin + "/")
         entry = kill_page.locator(".window-list-entry").filter(has_text="Kill fixture")
         entry.get_by_role("button", name="Kill Kill fixture window permanently").click()

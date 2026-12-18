@@ -47,7 +47,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tab_actions::{ExistingTabAction, TabActionError, TabActionService};
 use termdeck_web_auth::{
     AuthError, AuthLimits, AuthStore, AuthenticatedDeviceId, AuthenticatedSession,
-    MAX_OWNER_PASSWORD_BYTES, MIN_OWNER_PASSWORD_BYTES, SessionContext,
+    MAX_OWNER_PASSWORD_BYTES, MIN_OWNER_PASSWORD_BYTES, OwnerPasswordStore, PasswordError,
+    SessionContext,
 };
 use termdeck_web_core::{
     ControllerView, HostId, HostSnapshot, OwnerId, PaneSnapshot, PaneStatus, WindowSnapshot,
@@ -162,6 +163,7 @@ Options:\n\
   --invitation-ttl-ms N    Pairing-invitation lifetime, 1000..604800000\n\
   --create-invitation LABEL\n\
                            Create one local pairing invitation and exit\n\
+  --set-password-stdin     Read and replace the local owner password from stdin and exit\n\
   -h, --help               Show this help\n\n\
 Non-loopback listening remains refused. Authentication over plain HTTP is\n\
 available only with the explicit loopback-development opt-in.\n";
@@ -210,6 +212,13 @@ pub struct InvitationConfig {
     invitation_ttl: Duration,
 }
 
+#[derive(Clone, Debug)]
+pub struct SetPasswordConfig {
+    auth_directory: PathBuf,
+    host_id: HostId,
+    owner_id: OwnerId,
+}
+
 impl ServerConfig {
     pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<ConfigAction, ServerError> {
         let home = std::env::var_os("HOME").ok_or(ServerError::MissingHome)?;
@@ -238,6 +247,7 @@ impl ServerConfig {
         };
         let mut invitation_ttl = Duration::from_millis(DEFAULT_INVITATION_TTL_MS);
         let mut create_invitation_label: Option<String> = None;
+        let mut set_password_stdin = false;
         let mut arguments = args.into_iter();
         while let Some(argument) = arguments.next() {
             let argument = argument
@@ -360,6 +370,12 @@ impl ServerConfig {
                     create_invitation_label =
                         Some(next_value(&mut arguments, "--create-invitation")?);
                 }
+                "--set-password-stdin" => {
+                    if set_password_stdin {
+                        return Err(ServerError::DuplicateArgument("--set-password-stdin"));
+                    }
+                    set_password_stdin = true;
+                }
                 _ => return Err(ServerError::UnknownArgument(argument)),
             }
         }
@@ -371,6 +387,12 @@ impl ServerConfig {
         if config.max_stale < config.refresh_interval {
             return Err(ServerError::StaleWindowShorterThanRefresh);
         }
+        if create_invitation_label.is_some() && set_password_stdin {
+            return Err(ServerError::ConflictingArguments(
+                "--create-invitation",
+                "--set-password-stdin",
+            ));
+        }
         if let Some(device_label) = create_invitation_label {
             let auth_directory = config
                 .auth_directory
@@ -381,6 +403,16 @@ impl ServerConfig {
                 owner_id: config.owner_id,
                 device_label,
                 invitation_ttl,
+            }));
+        }
+        if set_password_stdin {
+            let auth_directory = config
+                .auth_directory
+                .ok_or(ServerError::AuthDirectoryRequired)?;
+            return Ok(ConfigAction::SetPassword(SetPasswordConfig {
+                auth_directory,
+                host_id: config.host_id,
+                owner_id: config.owner_id,
             }));
         }
         match (&config.auth_directory, config.allow_insecure_loopback_auth) {
@@ -410,12 +442,14 @@ impl ServerConfig {
 pub enum ConfigAction {
     Run(ServerConfig),
     CreateInvitation(InvitationConfig),
+    SetPassword(SetPasswordConfig),
     Help,
 }
 
 #[derive(Debug)]
 pub enum ServerError {
     Auth(AuthError),
+    Password(PasswordError),
     HttpAuth(HttpAuthError),
     Io(std::io::Error),
     State(StateError),
@@ -425,6 +459,7 @@ pub enum ServerError {
     Join(tokio::task::JoinError),
     AuthDirectoryRequired,
     CacheLockPoisoned,
+    ConflictingArguments(&'static str, &'static str),
     DuplicateArgument(&'static str),
     InsecureLoopbackAuthRequiresOptIn,
     InvalidAuthDirectory(&'static str),
@@ -452,6 +487,7 @@ impl fmt::Display for ServerError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Auth(error) => write!(formatter, "web authentication store failed: {error}"),
+            Self::Password(error) => write!(formatter, "owner password update failed: {error}"),
             Self::HttpAuth(error) => write!(formatter, "web authentication failed: {error}"),
             Self::Io(error) => write!(formatter, "web server I/O failed: {error}"),
             Self::State(error) => write!(formatter, "web state refresh failed: {error}"),
@@ -463,6 +499,9 @@ impl fmt::Display for ServerError {
                 formatter.write_str("--auth-dir is required for this authentication action")
             }
             Self::CacheLockPoisoned => formatter.write_str("snapshot cache lock is poisoned"),
+            Self::ConflictingArguments(first, second) => {
+                write!(formatter, "conflicting arguments {first} and {second}")
+            }
             Self::DuplicateArgument(option) => write!(formatter, "duplicate argument {option}"),
             Self::InsecureLoopbackAuthRequiresOptIn => formatter
                 .write_str("loopback HTTP authentication requires --allow-insecure-loopback-auth"),
@@ -516,6 +555,7 @@ impl Error for ServerError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Auth(error) => Some(error),
+            Self::Password(error) => Some(error),
             Self::HttpAuth(error) => Some(error),
             Self::Io(error) => Some(error),
             Self::State(error) => Some(error),
@@ -532,6 +572,12 @@ impl Error for ServerError {
 impl From<AuthError> for ServerError {
     fn from(error: AuthError) -> Self {
         Self::Auth(error)
+    }
+}
+
+impl From<PasswordError> for ServerError {
+    fn from(error: PasswordError) -> Self {
+        Self::Password(error)
     }
 }
 
@@ -1059,6 +1105,12 @@ struct InvitationOutput<'a> {
     expires_at_unix_ms: u64,
 }
 
+#[derive(Serialize)]
+struct PasswordUpdateOutput {
+    schema: &'static str,
+    ok: bool,
+}
+
 pub fn run_from_env() -> Result<(), ServerError> {
     match ServerConfig::parse(std::env::args_os().skip(1))? {
         ConfigAction::Help => {
@@ -1066,6 +1118,7 @@ pub fn run_from_env() -> Result<(), ServerError> {
             Ok(())
         }
         ConfigAction::CreateInvitation(config) => create_pairing_invitation(config),
+        ConfigAction::SetPassword(config) => set_owner_password_from_stdin(config),
         ConfigAction::Run(config) => {
             pin_server_memory();
             let workers = std::thread::available_parallelism()
@@ -1162,6 +1215,52 @@ fn create_pairing_invitation(config: InvitationConfig) -> Result<(), ServerError
         expires_at_unix_ms: invitation.expires_at_ms(),
     };
     println!("{}", serde_json::to_string(&output)?);
+    Ok(())
+}
+
+fn set_owner_password_from_stdin(config: SetPasswordConfig) -> Result<(), ServerError> {
+    set_owner_password_from_reader(config, std::io::stdin().lock())?;
+    let output = PasswordUpdateOutput {
+        schema: "termdeck.owner-password.v1",
+        ok: true,
+    };
+    println!("{}", serde_json::to_string(&output)?);
+    Ok(())
+}
+
+fn set_owner_password_from_reader(
+    config: SetPasswordConfig,
+    reader: impl std::io::Read,
+) -> Result<(), ServerError> {
+    use std::io::Read as _;
+    let mut raw = Zeroizing::new(Vec::new());
+    let limit = u64::try_from(MAX_OWNER_PASSWORD_BYTES + 3)
+        .map_err(|_| ServerError::NumericOverflow)?;
+    reader.take(limit).read_to_end(&mut raw)?;
+    if raw.len() > MAX_OWNER_PASSWORD_BYTES + 2 {
+        return Err(ServerError::Password(PasswordError::InvalidPassword));
+    }
+    let text = String::from_utf8(std::mem::take(&mut *raw))
+        .map_err(|_| ServerError::Password(PasswordError::InvalidPassword))?;
+    let mut password = Zeroizing::new(text);
+    if password.ends_with('\n') {
+        password.pop();
+        if password.ends_with('\r') {
+            password.pop();
+        }
+    }
+    ensure_auth_directory(&config.auth_directory)?;
+    let now_ms = unix_ms();
+    let _auth_store = AuthStore::open_or_create(
+        &config.auth_directory,
+        config.host_id.clone(),
+        config.owner_id.clone(),
+        now_ms,
+        AuthLimits::default(),
+    )?;
+    let password_store =
+        OwnerPasswordStore::new(&config.auth_directory, config.host_id, config.owner_id)?;
+    password_store.replace_password(password.as_str(), now_ms)?;
     Ok(())
 }
 
@@ -4963,7 +5062,7 @@ mod tests {
             assert!(script.contains("Pane ${paneId} · connecting"));
             assert!(script.contains("workspace-headerbar"));
             assert!(script.contains("workspace-tab-close"));
-            assert!(script.contains("Hide tab"));
+            assert!(script.contains("Hide (keep running)"));
             assert!(script.contains("Kill process…"));
             assert!(!script.contains("workspace-terminal-header"));
             assert!(!script.contains("Reconnecting in"));
@@ -7179,6 +7278,50 @@ mod auth_integration_tests {
             home.clone(),
         );
         assert!(matches!(invitation, Ok(ConfigAction::CreateInvitation(_))));
+        let set_password = ServerConfig::parse_with_home(
+            [
+                OsString::from("--auth-dir"),
+                OsString::from(auth_directory),
+                OsString::from("--set-password-stdin"),
+            ],
+            home.clone(),
+        );
+        assert!(matches!(set_password, Ok(ConfigAction::SetPassword(_))));
+        let set_password_no_dir = ServerConfig::parse_with_home(
+            [OsString::from("--set-password-stdin")],
+            home.clone(),
+        );
+        assert!(matches!(
+            set_password_no_dir,
+            Err(ServerError::AuthDirectoryRequired)
+        ));
+        let set_password_conflict = ServerConfig::parse_with_home(
+            [
+                OsString::from("--auth-dir"),
+                OsString::from(auth_directory),
+                OsString::from("--create-invitation"),
+                OsString::from("Laptop"),
+                OsString::from("--set-password-stdin"),
+            ],
+            home.clone(),
+        );
+        assert!(matches!(
+            set_password_conflict,
+            Err(ServerError::ConflictingArguments(_, _))
+        ));
+        let set_password_dup = ServerConfig::parse_with_home(
+            [
+                OsString::from("--auth-dir"),
+                OsString::from(auth_directory),
+                OsString::from("--set-password-stdin"),
+                OsString::from("--set-password-stdin"),
+            ],
+            home.clone(),
+        );
+        assert!(matches!(
+            set_password_dup,
+            Err(ServerError::DuplicateArgument("--set-password-stdin"))
+        ));
         let lan = ServerConfig::parse_with_home(
             [
                 OsString::from("--listen"),
@@ -7238,5 +7381,64 @@ Max locked memory         unlimited            unlimited            bytes
 
         assert!(!super::parse_memlock_allows_future(""));
         assert!(!super::parse_memlock_allows_future("Max locked memory\n"));
+    }
+
+    #[test]
+    fn set_owner_password_from_reader_rotates_and_preserves_sessions() {
+        let dir = TestDirectory::new("set-password-stdin");
+        let auth_dir = dir.path().join("auth");
+        let host = HostId::new("host-rotate")
+            .unwrap_or_else(|error| panic!("invalid host id: {error}"));
+        let owner = OwnerId::new("owner-rotate")
+            .unwrap_or_else(|error| panic!("invalid owner id: {error}"));
+        let config = super::SetPasswordConfig {
+            auth_directory: auth_dir.clone(),
+            host_id: host.clone(),
+            owner_id: owner.clone(),
+        };
+        super::set_owner_password_from_reader(config.clone(), b"initial-secret-1\n".as_slice())
+            .unwrap_or_else(|error| panic!("initial password setup failed: {error}"));
+
+        let pw_store = super::OwnerPasswordStore::new(&auth_dir, host.clone(), owner.clone())
+            .unwrap_or_else(|error| panic!("could not open password store: {error}"));
+        let proof = pw_store
+            .verify("initial-secret-1")
+            .unwrap_or_else(|error| panic!("initial password verify failed: {error}"));
+        let auth_store = AuthStore::open_or_create(
+            &auth_dir,
+            host.clone(),
+            owner.clone(),
+            unix_ms(),
+            AuthLimits::default(),
+        )
+        .unwrap_or_else(|error| panic!("could not open auth store: {error}"));
+        let session = auth_store
+            .create_password_session(&proof, "Laptop", unix_ms(), 60_000)
+            .unwrap_or_else(|error| panic!("could not create device session: {error}"));
+
+        super::set_owner_password_from_reader(config.clone(), b"rotated-secret-2\r\n".as_slice())
+            .unwrap_or_else(|error| panic!("password rotation failed: {error}"));
+        assert!(pw_store.verify("rotated-secret-2").is_ok());
+        assert!(matches!(
+            pw_store.verify("initial-secret-1"),
+            Err(super::PasswordError::Unauthenticated)
+        ));
+        assert!(
+            auth_store
+                .authenticate(session.session_secret().expose_secret(), unix_ms())
+                .is_ok()
+        );
+
+        let bad_host = super::SetPasswordConfig {
+            auth_directory: auth_dir,
+            host_id: HostId::new("wrong-host")
+                .unwrap_or_else(|error| panic!("invalid host id: {error}")),
+            owner_id: owner,
+        };
+        assert!(
+            super::set_owner_password_from_reader(bad_host, b"another-secret-3".as_slice())
+                .is_err()
+        );
+        assert!(pw_store.verify("rotated-secret-2").is_ok());
     }
 }

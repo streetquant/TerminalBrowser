@@ -670,8 +670,16 @@ window.T1000TabChrome = (container, { sidebar = false, selectPane, runAction, op
     const actionMenu = document.createElement("details");
     actionMenu.className = "workspace-actions";
     const actionSummary = node("summary", "", "⋯");
-    actionSummary.title = "Tab actions";
+    actionSummary.title = "Tab & window actions";
     actionSummary.setAttribute("aria-label", "Tab actions");
+    actionSummary.addEventListener("click", () => {
+      delete actionMenu.dataset.menuMode;
+    });
+    actionMenu.addEventListener("toggle", () => {
+      if (!actionMenu.open) {
+        delete actionMenu.dataset.menuMode;
+      }
+    });
     const actionPanel = node("div", "workspace-action-panel");
     actionMenu.append(actionSummary, actionPanel);
     rightTools.append(workspaceStatus, actionMenu);
@@ -781,7 +789,7 @@ window.T1000TabChrome = (container, { sidebar = false, selectPane, runAction, op
       actionTitle.textContent = rename ? "Rename tab" : "Kill process and close tab?";
       actionDescription.textContent = rename
         ? "Give this tab a name you can find quickly, or leave it empty to name it after its working directory. Its process will keep running."
-        : `This stops “${pane.title}” and removes its tab. Unsaved terminal work may be lost. To keep the process running, cancel and choose Hide tab instead.`;
+        : `This stops “${pane.title}” and removes its tab. Unsaved terminal work may be lost. To keep the process running, cancel and choose Hide (keep running) instead.`;
       renameField.hidden = !rename;
       renameInput.disabled = !rename;
       renameInput.value = pane.automaticTitle ? "" : pane.title;
@@ -855,7 +863,7 @@ window.T1000TabChrome = (container, { sidebar = false, selectPane, runAction, op
     let pendingAction = "";
     const tabChrome = window.T1000TabChrome(tabbar, {
       selectPane: id => switchPane(id, true), runAction: runTabAction,
-      openMenu: () => { actionMenu.open = true; actionSummary.focus(); },
+      openMenu: () => { actionMenu.dataset.menuMode = "tab"; actionMenu.open = true; actionSummary.focus(); },
     });
     const workspaceTools = window.T1000UI.attachWorkspace({
       root, toolbar: leftTools, menu: actionMenu,
@@ -863,7 +871,7 @@ window.T1000TabChrome = (container, { sidebar = false, selectPane, runAction, op
       selectPane: (id) => switchPane(id, true),
       getTerminal: () => terminalHost.termdeckTerminal,
       newTab: () => newButton.click(), runAction: runTabAction,
-      getWindow: () => envelope?.window, refresh: () => refreshWindow(),
+      getWindow: () => envelope?.window, refresh: (immediate = false) => refreshWindow(immediate),
       snapshot: async () => normalizeHost((await fetchJson(appPath("/_termdeck/api/v1/snapshot"))).payload), appPath,
       loadHidden: async () => (await fetchJson(appPath(`/_termdeck/api/v1/windows/${encodeURIComponent(routeSlug)}/hidden-tabs`), { method: "GET" })).payload,
       restoreHidden: async (id) => {
@@ -1001,15 +1009,32 @@ window.T1000TabChrome = (container, { sidebar = false, selectPane, runAction, op
       }
       lastActionSignature = signature;
       if (!actionPanel.firstChild) {
-        actionPanel.append(actionLink("All windows", appPath("/")), ...workspaceTools.menuItems(), node("hr", ""));
-        actionPanel.append(...["rename", "pause", "pin", "hide", "kill"].map(actionButton));
+        const tabHeading = node("p", "workspace-menu-heading", "This tab");
+        tabHeading.setAttribute("role", "presentation");
+        const [renameBtn, pinBtn, pauseBtn, hideBtn, killBtn] = ["rename", "pin", "pause", "hide", "kill"].map(actionButton);
+        const moveItems = workspaceTools.tabMenuItems?.() || [];
+        const windowRule = node("hr", "workspace-menu-window");
+        const windowHeading = node("p", "workspace-menu-heading workspace-menu-window", "Window");
+        windowHeading.setAttribute("role", "presentation");
+        const allWindows = actionLink("All windows", appPath("/"));
+        allWindows.classList.add("workspace-menu-window", "workspace-menu-mobile-only");
+        actionPanel.append(
+          tabHeading,
+          renameBtn, pinBtn, ...moveItems, pauseBtn, hideBtn, killBtn,
+          windowRule, windowHeading,
+          ...workspaceTools.menuItems(),
+          allWindows,
+        );
       }
-      const actions = [["Rename tab", "rename"],
-        pane?.status === "paused" ? ["Resume", "resume"] : ["Pause", "pause"],
+      const actions = [["Rename", "rename"],
         pane?.pinned ? ["Unpin", "unpin"] : ["Pin", "pin"],
-        ["Hide tab", "hide"], ["Kill process…", "kill"]];
+        pane?.status === "paused" ? ["Resume process", "resume"] : ["Pause process", "pause"],
+        ["Hide (keep running)", "hide"], ["Kill process…", "kill"]];
       actionPanel.querySelectorAll("[data-action]").forEach((button, index) => {
         [button.textContent, button.dataset.action] = actions[index];
+        button.disabled = Boolean(pendingAction) || !pane?.sessionId;
+      });
+      actionPanel.querySelectorAll("[data-requires-tab]").forEach((button) => {
         button.disabled = Boolean(pendingAction) || !pane?.sessionId;
       });
     }

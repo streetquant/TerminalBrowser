@@ -1676,7 +1676,10 @@ def main() -> int:
             # Desktop-parity tools must operate on the real terminal, not just
             # open decorative panels. Shortcuts must never leak into the PTY.
             before_tools = initial_raw.read_bytes()
-            click_action(page_two, "Show/hide Tabs pane")
+            click_action(page_two, "Show sidebar")
+            page_two.locator(".workspace-actions summary").click()
+            page_two.locator(".workspace-action-panel").get_by_role("button", name="Hide sidebar", exact=True).wait_for()
+            page_two.keyboard.press("Escape")
             sidebar = page_two.get_by_role("complementary", name="Tabs pane")
             sidebar.wait_for(state="visible")
             sidebar.get_by_role("searchbox").fill("no-such-sidebar-tab")
@@ -1704,6 +1707,9 @@ def main() -> int:
             page_two.screenshot(path=str(output / "desktop-style-tabs-pane-mobile.png"))
             sidebar.get_by_role("button", name="Hide Tabs pane", exact=True).click()
             sidebar.wait_for(state="hidden")
+            page_two.locator(".workspace-actions summary").click()
+            page_two.locator(".workspace-action-panel").get_by_role("button", name="Show sidebar", exact=True).wait_for()
+            page_two.keyboard.press("Escape")
             mobile_geometry = tmux_geometry(tmux, base_env, initial_tmux_name)
             control_before_desktop = latest_socket_control("two")
             page_two.set_viewport_size({"width": 1280, "height": 800})
@@ -1773,7 +1779,7 @@ def main() -> int:
             tools_dialog.get_by_role("textbox", name="Codex prompt").wait_for(timeout=3000)
             tools_dialog.get_by_role("combobox", name="Directory").wait_for(timeout=3000)
             page_two.keyboard.press("Escape")
-            click_action(page_two, "Settings · themes and fonts")
+            click_action(page_two, "Settings")
             try:
                 tools_dialog.get_by_label("Terminal text size (px)").wait_for(timeout=3000)
             except Exception as exc:
@@ -1805,7 +1811,7 @@ def main() -> int:
                            "background": "#2e3440", "red": "#bf616a", "font": '"Liberation Mono", monospace'}:
                 raise AssertionError(f"appearance did not persist or xterm diverged from tmux {current_size}: {options}")
             result["geometry"]["after_appearance"] = appearance_geometry
-            click_action(page_two, "Settings · themes and fonts")
+            click_action(page_two, "Settings")
             palette_backgrounds = {"t1000": "#0a0d13", "terminator": "#000000", "catppuccin": "#1e1e2e",
                                    "tokyo-night": "#1a1b26", "nord": "#2e3440", "one-dark": "#282c34", "solarized-dark": "#002b36"}
             for palette, background in palette_backgrounds.items():
@@ -1819,7 +1825,8 @@ def main() -> int:
                 raise AssertionError("terminal palette or font did not reset")
             result["assertions"]["desktop_palette_and_font_preferences_preserve_geometry"] = True
             page_two.keyboard.press("Escape")
-            click_action(page_two, "Keyboard shortcuts")
+            click_action(page_two, "Settings")
+            tools_dialog.get_by_role("button", name="Keyboard shortcuts", exact=True).click()
             tools_dialog.get_by_text("Ctrl + Alt + T", exact=True).wait_for()
             page_two.keyboard.press("Escape")
             if initial_raw.read_bytes() != before_tools:
@@ -1842,7 +1849,7 @@ def main() -> int:
             home_page.close()
             result["assertions"]["searchable_window_list_preserves_focus"] = True
 
-            click_action(page_two, "Rename tab")
+            click_action(page_two, "Rename")
             action_dialog = page_two.locator("#workspace-action-dialog")
             action_dialog.wait_for(state="visible")
             action_dialog.screenshot(path=str(output / "rename-dialog.png"))
@@ -1865,7 +1872,7 @@ def main() -> int:
                 timeout=8,
                 detail="tab unpin",
             )
-            click_action(page_two, "Pause")
+            click_action(page_two, "Pause process")
             wait_until(
                 lambda: (database_row(database, created_id) or {}).get("status") == "paused",
                 timeout=8,
@@ -1879,7 +1886,7 @@ def main() -> int:
                 "() => document.querySelector('#terminal-status')?.textContent === 'Live'",
                 timeout=15_000,
             )
-            click_action(page_two, "Resume")
+            click_action(page_two, "Resume process")
             wait_until(
                 lambda: (database_row(database, created_id) or {}).get("status") == "running",
                 timeout=8,
@@ -1889,7 +1896,7 @@ def main() -> int:
             if hidden is None:
                 raise AssertionError("browser-created tab vanished before hide")
             hidden_tmux_name = str(hidden["tmux_name"])
-            click_action(page_two, "Hide tab")
+            click_action(page_two, "Hide (keep running)")
             wait_until(
                 lambda: (
                     (row := database_row(database, created_id)) is not None
@@ -1923,7 +1930,8 @@ def main() -> int:
             )
             if rejected_restore.status != 403 or database_row(database, created_id)["visible"] != 0:
                 raise AssertionError("hidden-tab restoration bypassed CSRF protection")
-            click_action(page_two, "Hidden tabs")
+            click_action(page_two, "All tabs")
+            page_two.locator("#management-dialog").get_by_role("button", name="Hidden tabs", exact=True).click()
             tools_dialog.get_by_role("button", name="Renamed Browser Tab", exact=False).click()
             tools_dialog.wait_for(state="hidden", timeout=20000)
             page_two.wait_for_url(f"**/random/t/{created_id}")
@@ -1935,7 +1943,7 @@ def main() -> int:
             ).strip()
             if restored_pid != hidden_pid or database_row(database, created_id)["visible"] != 1:
                 raise AssertionError(f"reopening a hidden tab restarted or failed to restore it: before_pid={hidden_pid}, after_pid={restored_pid}, row={database_row(database, created_id)}")
-            click_action(page_two, "Hide tab")
+            click_action(page_two, "Hide (keep running)")
             page_two.wait_for_function(
                 "id => ![...document.querySelectorAll('.workspace-tab')].some(tab => tab.dataset.paneId === id)",
                 arg=created_id,

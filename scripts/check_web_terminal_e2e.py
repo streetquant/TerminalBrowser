@@ -885,7 +885,7 @@ def main() -> int:
             type_command(page_one, "printf 'NEW_TAB_INPUT_OK\\n'", "NEW_TAB_INPUT_OK")
 
             page_one.locator('summary[aria-label="Tab actions"]').click()
-            page_one.locator(".workspace-action-panel button", has_text="Rename tab").click()
+            page_one.locator(".workspace-action-panel button", has_text="Rename").click()
             action_dialog = page_one.locator("#workspace-action-dialog")
             action_dialog.wait_for(state="visible")
             action_dialog.locator('input[name="rename"]').fill("Renamed browser tab")
@@ -900,7 +900,7 @@ def main() -> int:
             page_one.locator(".workspace-action-panel button", has_text="Unpin").click()
             wait_until(lambda: (registry_row(database, created_id) or {}).get("pinned") == 0)
             page_one.locator('summary[aria-label="Tab actions"]').click()
-            page_one.locator(".workspace-action-panel button", has_text="Pause").click()
+            page_one.locator(".workspace-action-panel button", has_text="Pause process").click()
             wait_until(lambda: (registry_row(database, created_id) or {}).get("status") == "paused")
             page_one.reload(wait_until="domcontentloaded", timeout=15_000)
             page_one.locator("#terminal-xterm .xterm").wait_for(state="visible", timeout=15_000)
@@ -909,7 +909,7 @@ def main() -> int:
                 timeout=15_000,
             )
             page_one.locator('summary[aria-label="Tab actions"]').click()
-            page_one.locator(".workspace-action-panel button", has_text="Resume").click()
+            page_one.locator(".workspace-action-panel button", has_text="Resume process").click()
             wait_until(lambda: (registry_row(database, created_id) or {}).get("status") == "running")
             hidden = registry_row(database, created_id)
             if hidden is None:

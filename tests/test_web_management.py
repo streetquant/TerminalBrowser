@@ -88,6 +88,29 @@ def test_reorder_is_exact_and_stale_orders_roll_back(registry):
     assert [row.id for row in store.visible_records()] == ids[::-1]
 
 
+def test_reorder_handles_duplicate_tab_indices_matching_web_state_order(tmp_path):
+    store = SessionStore(tmp_path / "sessions.sqlite3")
+    try:
+        store.remember_window("dup", "Duplicate indices")
+        a = store.create("tab-a", "test", "bash", str(tmp_path), window_id="dup", window_title="Duplicate indices", tab_index=0)
+        b = store.create("tab-b", "test", "bash", str(tmp_path), window_id="dup", window_title="Duplicate indices", tab_index=0)
+        c = store.create("tab-c", "test", "bash", str(tmp_path), window_id="dup", window_title="Duplicate indices", tab_index=0)
+        # Assign distinct last_opened_at values so SQLite ORDER BY last_opened_at DESC
+        # (SessionStore.list) disagrees with termdeck-web-state's ASC order.
+        store.conn.execute("UPDATE sessions SET tab_index = 0, last_opened_at = '2026-01-01T00:00:01Z' WHERE id = ?", (a.id,))
+        store.conn.execute("UPDATE sessions SET tab_index = 0, last_opened_at = '2026-01-01T00:00:02Z' WHERE id = ?", (b.id,))
+        store.conn.execute("UPDATE sessions SET tab_index = 0, last_opened_at = '2026-01-01T00:00:03Z' WHERE id = ?", (c.id,))
+        store.conn.commit()
+        expected = [a.id, b.id, c.id]
+        desired = [b.id, c.id, a.id]
+        handle(store, {"operation": "reorder", "window_id": "dup", "expected": expected, "ids": desired})
+        assert [(row.id, row.tab_index) for row in store.visible_records()] == [
+            (b.id, 0), (c.id, 1), (a.id, 2),
+        ]
+    finally:
+        store.close()
+
+
 def test_move_is_atomic_and_preserves_session_identity(registry):
     store, rows = registry
     first = store.update(rows[0].id, status="running", last_pid=12345, pinned=True)
