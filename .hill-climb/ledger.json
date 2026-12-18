@@ -102,6 +102,24 @@
         "note": "Chromium with worker fonts. Ctrl+L preserved two rows and a 198px swipe moved 10 lines. One overloaded tara run exceeded 5ms p95. Interleaved 480-write comparison on sama p95 matched 4.4ms and 120-key render p95 16.2 to 16.1ms. Verify independently.",
         "stretch_10x_met": true,
         "value": 0.0
+      },
+      {
+        "evidence": "Ctrl+L lost CODEX_SCROLL_ROW_0249 in real Chromium + tmux in both modes. Inline baseY 486\u21921 and 502\u21921, no marker. Fullscreen wheel worked before (0236\u21920224) then after Ctrl+L neither wheel nor swipe recovered a single row. /warp/codex/artifacts/t1000-clear-01a28745/pty-{2214653,915800,868114}.log",
+        "measured_at_utc": "2026-12-18T05:20:52Z",
+        "meets_min_2x": true,
+        "multiple": 2.0,
+        "note": "Follow-up: real Codex on original 0f39084, pre-fix marker path fails, independent touch routing baseline still moves.",
+        "stretch_10x_met": false,
+        "value": 1.0
+      },
+      {
+        "evidence": "Chromium full server 77c0c947, real tmux 3.8 and Codex 0.177.3, failing original ca49a05d in both tests job 150205. Job 150204 after two Ctrl+L keys, first visible transcript row 236\u2192232 wheel\u2192227 swipe in fullscreen, 236\u2192235\u2192230 in inline. Bash and non-Codex alternate bytes passed. Parser split purge check and mobile swipe passed, 80-write p95 4.3ms in job 150199.",
+        "measured_at_utc": "2026-12-18T05:34:16Z",
+        "meets_min_2x": true,
+        "multiple": "inf",
+        "note": "Scoped fullscreen Codex protection and inline paired erase handling. Unrelated clears, redraws, ordinary shell and fullscreen Ctrl+L retained.",
+        "stretch_10x_met": true,
+        "value": 0.0
       }
     ]
   },
@@ -129,6 +147,20 @@
       "iterations_count": 1,
       "measured_at_utc": "2026-12-18T04:25:17Z",
       "metric_id": "t1000_unwanted_window_menu_entries",
+      "multiple": "inf",
+      "schema": "hill-climb.receipt.v1",
+      "stretch_10x_met": true,
+      "verifier_id": "SunnyBirch"
+    },
+    {
+      "achieved": 0.0,
+      "baseline": 2,
+      "bead_id": "t1000-web-terminal-copy-scroll-3gb",
+      "contract_sha256": "0de761cd3ae0586fcaae1f4b40b3b4afe3509b7b31ee31736e2265f056fd1a97",
+      "evidence": "{\"ctrl_l\": [[{\"bytes\": [12], \"wheel\": false}], 2, \"visible-marker\", \"$ \"], \"start\": 74, \"swipe\": 62}\n{\"failed_scroll_paths\": 0, \"writes\": {\"p50_ms\": 4.100000023841858, \"p95_ms\": 4.600000023841858}, \"app_pages\": [{\"direction\": \"up\", \"count\": 1}], \"mouse_reports\": 12}",
+      "iterations_count": 4,
+      "measured_at_utc": "2026-12-18T05:37:01Z",
+      "metric_id": "t1000_ctrl_l_and_touch_stalled_paths",
       "multiple": "inf",
       "schema": "hill-climb.receipt.v1",
       "stretch_10x_met": true,

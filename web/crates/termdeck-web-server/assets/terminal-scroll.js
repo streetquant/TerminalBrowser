@@ -96,20 +96,37 @@
     // Readline under tmux clears with CUP home + ED0, other shells use ED2.
     // Intercept only the clear following Ctrl+L. Keeping scroll-on-erase on
     // permanently would save every normal-screen TUI repaint as history.
-    let clearHandler = null, clearTimer = 0;
+    let clearHandler = null, clearTimer = 0, pendingClears = 0, expectPurge = false;
     const cancelClear = () => {
       clearHandler?.dispose();
       clearHandler = null;
       window.clearTimeout(clearTimer);
+      pendingClears = 0;
+      expectPurge = false;
     };
     subscriptions.push(terminal.onKey(({key}) => {
-      if (clearHandler) cancelClear();
-      if (key !== "\x0c" || !localBuffer()) return;
+      if (key !== "\x0c" || !localBuffer()) {
+        if (clearHandler) cancelClear();
+        return;
+      }
+      pendingClears++;
+      window.clearTimeout(clearTimer);
+      clearTimer = window.setTimeout(cancelClear, 3000);
+      if (clearHandler) return;
       clearHandler = terminal.parser.registerCsiHandler({final: "J"}, ([mode]) => {
         const buffer = terminal.buffer.active;
-        const full = mode === 2 || (mode === 0 && buffer.cursorX === 0 && buffer.cursorY === 0);
-        if (!full || !localBuffer()) return false;
-        cancelClear();
+        const home = buffer.cursorX === 0 && buffer.cursorY === 0;
+        // Inline Codex pairs a full clear with a scrollback purge (ED2, ED3).
+        // Consume just that trailing purge, even across WebSocket writes.
+        if (expectPurge) {
+          expectPurge = false;
+          if (!pendingClears) cancelClear();
+          if (mode === 3 && home) return true;
+        }
+        if (!pendingClears || !(mode === 2 || (mode === 0 && home))) return false;
+        pendingClears--;
+        expectPurge = mode === 2 && home;
+        if (!expectPurge && !pendingClears) cancelClear();
         // xterm 6 exposes no public synchronous ED2. Use its native erase
         // handler in parser order, including when the prompt shares this write.
         const handler = terminal._core?._inputHandler;
@@ -119,7 +136,6 @@
         try { return handler.eraseInDisplay({params: [2]}); }
         finally { terminal.options.scrollOnEraseInDisplay = original; }
       });
-      clearTimer = window.setTimeout(cancelClear, 3000);
     }));
     // A finger moves the content. Keep horizontal panning and pinch zoom
     // native, and defer keyboard focus until a tap has actually completed.
@@ -269,6 +285,10 @@
     update();
     return {
       isWheelInput() { return wheelEvent !== null && wheelEvent.eventPhase !== Event.NONE; },
+      historyPreserved() {
+        cancelClear();
+        notice("Codex history kept. Scroll up to read earlier messages.");
+      },
       dispose() {
         if (disposed) return;
         disposed = true; wheelEvent = null;

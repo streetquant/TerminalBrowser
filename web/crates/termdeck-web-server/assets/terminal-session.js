@@ -518,6 +518,8 @@ window.T1000TerminalSession = (() => {
         return;
       }
       queuedBytes += bytes.length;
+      // Keep Ctrl+L in its own frame even when a paste is waiting to flush.
+      if (bytes.length === 1 && bytes[0] === 12 && batchBytes) flushInputBatch(false);
       for (let offset = 0; offset < bytes.length; offset += MAX_FRAME_BYTES) {
         const chunk = bytes.subarray(offset, Math.min(bytes.length, offset + MAX_FRAME_BYTES));
         if (batchBytes > 0 && batchBytes + chunk.length > MAX_FRAME_BYTES) {
@@ -780,6 +782,7 @@ window.T1000TerminalSession = (() => {
         inFlight.delete(sequence);
         queuedBytes = Math.max(0, queuedBytes - frame.bytes.length);
         applyControl(event.control);
+        if (event.history_preserved === true) scroll.historyPreserved();
         sendAvailable();
         return;
       }

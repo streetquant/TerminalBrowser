@@ -62,6 +62,7 @@ const MAX_COLUMNS: u16 = 1_000;
 const MIN_ROWS: u16 = 2;
 const MAX_ROWS: u16 = 500;
 const INPUT_FRAME_TYPE: u8 = 1;
+const CTRL_L: &[u8] = b"\x0c";
 const MOUSE_WHEEL_FRAME_TYPE: u8 = 2;
 const APPLICATION_SCROLL_FRAME_TYPE: u8 = 3;
 const MAX_APPLICATION_SCROLL_PAGES: usize = 8;
@@ -248,6 +249,8 @@ struct AckEvent<'a> {
     sequence: u64,
     control: &'a TerminalControlView,
     duplicate: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    history_preserved: bool,
 }
 
 #[derive(Serialize)]
@@ -426,7 +429,9 @@ async fn run_terminal_socket_inner(
                             control.set_writer_mode(writer_active, viewport_geometry).await?;
                             send_sink_json(&mut sender, &ControlEvent { r#type: "control", control: &control_view, focused: false }).await?;
                         }
-                        if kind == InputKind::Raw && bytes.len() <= INPUT_CHUNK_BYTES {
+                        // Keep a standalone Ctrl+L distinct from adjacent keystrokes.
+                        // Never interpret form feeds inside a paste as shortcuts.
+                        if kind == InputKind::Raw && bytes != CTRL_L && bytes.len() <= INPUT_CHUNK_BYTES {
                             let mut raw_frames = Vec::with_capacity(8);
                             let mut raw_messages = Vec::with_capacity(8);
                             let mut coalesced = Vec::with_capacity(bytes.len().max(64));
@@ -444,6 +449,7 @@ async fn run_terminal_socket_inner(
                                     Ok(Message::Binary(next_bin)) => {
                                         if let Ok((next_seq, next_bytes, InputKind::Raw)) =
                                             parse_input_frame(next_bin.as_ref())
+                                            && next_bytes != CTRL_L
                                             && last_seq.checked_add(1) == Some(next_seq)
                                             && coalesced.len().saturating_add(next_bytes.len())
                                                 <= INPUT_CHUNK_BYTES
@@ -495,6 +501,7 @@ async fn run_terminal_socket_inner(
                                                         sequence: *ack_seq,
                                                         control: &ack_view,
                                                         duplicate: false,
+                                                        history_preserved: false,
                                                     })
                                                     .map_err(StreamError::Json)?;
                                                     sender
@@ -543,18 +550,19 @@ async fn run_terminal_socket_inner(
                         match decision {
                             InputDecision::Duplicate(view) => {
                                 control_view = view;
-                                send_sink_json(&mut sender, &AckEvent { r#type: "ack", sequence, control: &control_view, duplicate: true }).await?;
+                                send_sink_json(&mut sender, &AckEvent { r#type: "ack", sequence, control: &control_view, duplicate: true, history_preserved: false }).await?;
                             }
                             InputDecision::Execute(permit) => {
                                 let delivered = match kind {
-                                    InputKind::Raw | InputKind::MouseMotion => control.send_input(bytes).await,
-                                    InputKind::MouseWheel => control.send_mouse_wheel(bytes).await,
-                                    InputKind::ApplicationScroll => control.send_application_scroll(bytes).await,
+                                    InputKind::Raw if bytes == CTRL_L => control.handle_ctrl_l().await,
+                                    InputKind::Raw | InputKind::MouseMotion => control.send_input(bytes).await.map(|()| false),
+                                    InputKind::MouseWheel => control.send_mouse_wheel(bytes).await.map(|()| false),
+                                    InputKind::ApplicationScroll => control.send_application_scroll(bytes).await.map(|()| false),
                                 };
                                 match delivered {
-                                    Ok(()) => {
+                                    Ok(history_preserved) => {
                                         control_view = terminal.complete_input(permit, InputOutcome::Committed, unix_ms()).await?;
-                                        send_sink_json(&mut sender, &AckEvent { r#type: "ack", sequence, control: &control_view, duplicate: false }).await?;
+                                        send_sink_json(&mut sender, &AckEvent { r#type: "ack", sequence, control: &control_view, duplicate: false, history_preserved }).await?;
                                     }
                                     Err(error) => {
                                         let _result = terminal.complete_input(permit, InputOutcome::Indeterminate, unix_ms()).await;
@@ -1354,6 +1362,34 @@ impl TmuxControl {
         Ok(())
     }
 
+    // Fullscreen Codex clears its own conversation on Ctrl+L. The alternate
+    // buffer has no browser scrollback from which to recover it. Query the
+    // current pane only for this key, after authorization, so switching back
+    // to a shell or a different TUI immediately restores normal delivery.
+    async fn handle_ctrl_l(&self) -> Result<bool, StreamError> {
+        let reply = self
+            .command(format!(
+                "display-message -p -t {} '#{{?alternate_on,#{{pane_pid}},0}}'",
+                self.pane_id
+            ))
+            .await?;
+        let pid = reply
+            .lines
+            .first()
+            .and_then(|line| std::str::from_utf8(line).ok())
+            .and_then(|value| value.parse::<u32>().ok())
+            .unwrap_or_default();
+        if pid != 0
+            && tokio::task::spawn_blocking(move || foreground_codex(pid))
+                .await
+                .unwrap_or(false)
+        {
+            return Ok(true);
+        }
+        self.send_input(CTRL_L).await?;
+        Ok(false)
+    }
+
     async fn send_input(&self, bytes: &[u8]) -> Result<(), StreamError> {
         if bytes.is_empty() || bytes.len() > MAX_TERMINAL_INPUT_BYTES {
             return Err(StreamError::ClientProtocol(
@@ -1776,6 +1812,52 @@ fn decode_tmux_output(encoded: &[u8]) -> Vec<u8> {
         }
     }
     decoded
+}
+
+// tmux can report the launcher (bash or Python) as pane_current_command.
+// Follow only the foreground group on this TTY, never background jobs or a
+// host-wide process list. No command arguments or session contents are read.
+fn foreground_codex(pane_pid: u32) -> bool {
+    fn process(pid: u32) -> Option<(bool, u32, u32, u32)> {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let (name, fields) = stat.rsplit_once(')')?;
+        // After comm: state, ppid, pgrp, session, tty_nr, tpgid.
+        let mut fields = fields.split_ascii_whitespace();
+        let group = fields.nth(2)?.parse().ok()?;
+        let tty = fields.nth(1)?.parse().ok()?;
+        let foreground = fields.next()?.parse().ok()?;
+        Some((name.split_once('(')?.1 == "codex", group, tty, foreground))
+    }
+    let Some((_, _, tty, foreground)) = process(pane_pid) else {
+        return false;
+    };
+    if tty == 0 || foreground == 0 {
+        return false;
+    }
+    const LIMIT: usize = 32;
+    let mut pending = vec![foreground];
+    for _ in 0..LIMIT {
+        let Some(pid) = pending.pop() else { break };
+        let Some((codex, group, device, active)) = process(pid) else {
+            continue;
+        };
+        if group != foreground || device != tty || active != foreground {
+            continue;
+        }
+        if codex {
+            return true;
+        }
+        if let Ok(children) = std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children")) {
+            let capacity = LIMIT - pending.len();
+            pending.extend(
+                children
+                    .split_ascii_whitespace()
+                    .take(capacity)
+                    .filter_map(|s| s.parse::<u32>().ok()),
+            );
+        }
+    }
+    false
 }
 
 struct PaneState {

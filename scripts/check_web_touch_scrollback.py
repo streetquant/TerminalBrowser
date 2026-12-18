@@ -82,6 +82,16 @@ def check(browser):
     assert page.evaluate("buffer().baseY") == base
     write("\x1b[3J")
     assert page.evaluate("buffer().baseY") == 0
+    # Inline Codex sends ED2 followed by ED3, sometimes split across writes.
+    # Retain both older history and the last visible row, then disarm.
+    write("old-row\r\n" + "line\r\n" * 60 + "last-row")
+    page.keyboard.press("Control+l")
+    write("\x1b[r\x1b[0m\x1b[H\x1b[2J\x1b[")
+    write("3J\x1b[Hprompt")
+    assert page.evaluate("line(0) === 'old-row' && line(buffer().baseY - 1) === 'last-row'")
+    assert page.evaluate("line(buffer().baseY) === 'prompt'")
+    write("\x1b[3J")
+    assert page.evaluate("buffer().baseY") == 0
     page.evaluate("inputs.length = 0")
     write("\x1b[?1049h")
     swipe(cdp)
