@@ -12,6 +12,7 @@ import tempfile
 import threading
 import time
 import tty
+import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -540,6 +541,43 @@ def apply_theme(terminal: Vte.Terminal, theme: TerminalTheme, *, font_override: 
         except Exception:
             pass
 
+
+
+_CLIPBOARD_IMAGE_URI_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"})
+_CLIPBOARD_IMAGE_MIME_SUFFIX = (
+    ("image/png", ".png"),
+    ("image/jpeg", ".jpg"),
+    ("image/webp", ".webp"),
+    ("image/gif", ".gif"),
+    ("image/bmp", ".bmp"),
+    ("image/tiff", ".tiff"),
+)
+_CLIPBOARD_PLAIN_TEXT_TARGETS = frozenset(
+    {"UTF8_STRING", "STRING", "TEXT", "text/plain", "text/plain;charset=utf-8"}
+)
+
+
+def _local_image_path_from_uri_text(text: str) -> str | None:
+    stripped = text.strip()
+    if not stripped or "\n" in stripped or "\r" in stripped:
+        return None
+    if not stripped.lower().startswith("file://"):
+        return None
+    parsed = urllib.parse.urlparse(stripped)
+    if parsed.scheme.lower() != "file" or parsed.netloc.lower() not in {"", "localhost"}:
+        return None
+    decoded = urllib.parse.unquote(parsed.path)
+    if not decoded:
+        return None
+    candidate = Path(decoded)
+    if candidate.suffix.lower() not in _CLIPBOARD_IMAGE_URI_SUFFIXES:
+        return None
+    try:
+        if not candidate.is_file():
+            return None
+    except OSError:
+        return None
+    return shlex.quote(str(candidate))
 
 
 class AttachTerminal(Gtk.Box):
@@ -2073,6 +2111,41 @@ class AttachTerminal(Gtk.Box):
                     pass
             return False
 
+    def _paste_clipboard_image_bytes(self, payload: bytes, *, suffix: str = ".png") -> bool:
+        """Persist raw clipboard image bytes to a private temp file and paste its path."""
+        if not payload or getattr(self, "_detached", False):
+            return False
+        if not suffix.startswith("."):
+            suffix = ".png"
+        fd = -1
+        path = ""
+        try:
+            fd, path = tempfile.mkstemp(prefix="terminalbrowser-clipboard-", suffix=suffix)
+            with os.fdopen(fd, "wb") as handle:
+                fd = -1
+                handle.write(payload)
+                handle.flush()
+            if not self._feed_text(shlex.quote(path)):
+                raise OSError("clipboard image path could not be pasted")
+            paths = getattr(self, "_clipboard_image_paths", None)
+            if paths is None:
+                paths = set()
+                self._clipboard_image_paths = paths
+            paths.add(path)
+            return True
+        except Exception:
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            if path:
+                try:
+                    Path(path).unlink(missing_ok=True)
+                except OSError:
+                    pass
+            return False
+
     def _cleanup_clipboard_images(self) -> None:
         paths = getattr(self, "_clipboard_image_paths", set())
         for path in tuple(paths):
@@ -2136,7 +2209,8 @@ class AttachTerminal(Gtk.Box):
                 return
             clean_text = _normalise(text)
             if clean_text:
-                self._feed_text(clean_text)
+                image_uri_path = _local_image_path_from_uri_text(clean_text)
+                self._feed_text(image_uri_path or clean_text)
                 return
             if requested_selection == Gdk.SELECTION_CLIPBOARD and _request_image(
                 requested_selection,
@@ -2147,6 +2221,86 @@ class AttachTerminal(Gtk.Box):
             ):
                 return
             _finish_without_payload(allow_clipboard_fallback=allow_clipboard_fallback)
+
+        def _request_raw_image_contents(
+            requested_selection,
+            mime_suffix_pairs: list[tuple[str, str]],
+        ) -> bool:
+            clipboard = self._system_clipboard(requested_selection)
+            if clipboard is None or not hasattr(clipboard, "request_contents") or not mime_suffix_pairs:
+                return False
+
+            def _try_index(index: int) -> None:
+                if getattr(self, "_detached", False) or index >= len(mime_suffix_pairs):
+                    return
+                mime, suffix = mime_suffix_pairs[index]
+                try:
+                    atom = Gdk.Atom.intern(mime, False)
+                except Exception:
+                    _try_index(index + 1)
+                    return
+
+                def _received(_clipboard, selection_data, *_args) -> None:
+                    if getattr(self, "_detached", False):
+                        return
+                    raw = None
+                    if selection_data is not None:
+                        try:
+                            if hasattr(selection_data, "get_length") and selection_data.get_length() <= 0:
+                                raw = None
+                            elif hasattr(selection_data, "get_data"):
+                                raw = selection_data.get_data()
+                        except Exception:
+                            raw = None
+                    if isinstance(raw, (bytes, bytearray)) and raw:
+                        if self._paste_clipboard_image_bytes(bytes(raw), suffix=suffix):
+                            return
+                    _try_index(index + 1)
+
+                try:
+                    clipboard.request_contents(atom, _received, None)
+                except TypeError:
+                    try:
+                        clipboard.request_contents(atom, _received)
+                    except Exception:
+                        _try_index(index + 1)
+                except Exception:
+                    _try_index(index + 1)
+
+            _try_index(0)
+            return True
+
+        def _start_text_paste() -> None:
+            if _request_text(
+                selection,
+                lambda text: _finish_text(
+                    text,
+                    requested_selection=selection,
+                    allow_clipboard_fallback=True,
+                ),
+            ):
+                return
+            _finish_without_payload(allow_clipboard_fallback=True)
+
+        def _request_targets(requested_selection, callback) -> bool:
+            clipboard = self._system_clipboard(requested_selection)
+            if clipboard is None or not hasattr(clipboard, "request_targets"):
+                return False
+
+            def _received(_clipboard, atoms, *_args) -> None:
+                callback(atoms)
+
+            try:
+                clipboard.request_targets(_received, None)
+                return True
+            except TypeError:
+                try:
+                    clipboard.request_targets(_received)
+                    return True
+                except Exception:
+                    return False
+            except Exception:
+                return False
 
         def _request_text(requested_selection, callback) -> bool:
             clipboard = self._system_clipboard(requested_selection)
@@ -2188,16 +2342,42 @@ class AttachTerminal(Gtk.Box):
             except Exception:
                 return False
 
-        if _request_text(
-            selection,
-            lambda text: _finish_text(
-                text,
-                requested_selection=selection,
-                allow_clipboard_fallback=True,
-            ),
-        ):
-            return True
-        _finish_without_payload(allow_clipboard_fallback=True)
+        if selection == Gdk.SELECTION_CLIPBOARD:
+            def _handle_targets(atoms) -> None:
+                if getattr(self, "_detached", False):
+                    return
+                names: set[str] = set()
+                for atom in atoms or ():
+                    try:
+                        name = atom.name() if hasattr(atom, "name") else str(atom)
+                    except Exception:
+                        name = ""
+                    if name:
+                        names.add(str(name))
+                image_pairs = [
+                    (mime, suffix)
+                    for mime, suffix in _CLIPBOARD_IMAGE_MIME_SUFFIX
+                    if mime in names
+                ]
+                has_plain = bool(names & _CLIPBOARD_PLAIN_TEXT_TARGETS)
+                if image_pairs and not has_plain:
+                    def _on_target_image(image) -> None:
+                        if getattr(self, "_detached", False):
+                            return
+                        if image is not None and self._paste_clipboard_image(image):
+                            return
+                        _request_raw_image_contents(selection, image_pairs)
+
+                    if _request_image(selection, _on_target_image):
+                        return
+                    _request_raw_image_contents(selection, image_pairs)
+                    return
+                _start_text_paste()
+
+            if _request_targets(selection, _handle_targets):
+                return True
+
+        _start_text_paste()
         return True
 
     def _selected_text(self) -> str:

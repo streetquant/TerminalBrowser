@@ -1163,6 +1163,24 @@ html[data-chrome] .terminal-scroll-live {
   font-size: 12px;
 }
 .terminal-copy-notice button { padding: 3px 7px; }
+.terminal-copy-manual:not([hidden]) {
+  position: absolute;
+  z-index: 12;
+  top: 44px;
+  right: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: min(380px, calc(100% - 32px));
+  padding: 8px 10px;
+  color: var(--td-text);
+  background: var(--td-raised);
+  border: 1px solid var(--td-border-strong);
+  border-radius: 4px;
+  font-size: 12px;
+}
+.terminal-copy-manual-header { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.terminal-copy-manual-text { width: 100%; resize: vertical; font: 12px/1.35 monospace; color: inherit; background: var(--td-bg); border: 1px solid var(--td-border); border-radius: 3px; padding: 6px; }
 
 .terminal-overlay {
   position: absolute;

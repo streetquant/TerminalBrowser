@@ -445,7 +445,7 @@ window.T1000UI = (() => {
       if (!open("Keyboard shortcuts", replace)) return;
       modal.onkeydown = null;
       const table = element("dl", "workspace-shortcuts");
-      for (const [action, keys] of [["New tab", "Ctrl + Alt + T"], ["Search tabs", "Ctrl + Shift + K"], ["Launch Codex in directories", "Ctrl + Shift + P"], ["Find in terminal", "Ctrl + Shift + F"], ["Switch to tab 1–9", "Alt + 1–9"], ["Previous / next tab", "Ctrl + Page Up / Down"], ["Rename tab", "Double-click tab"], ["Tab menu", "Right-click tab"], ["Close menu or dialog", "Escape"]]) {
+      for (const [action, keys] of [["Copy selection", "Ctrl + Shift + C / Cmd + C"], ["Paste text or screenshot", "Ctrl + V / Ctrl + Shift + V / Cmd + V"], ["New tab", "Ctrl + Alt + T"], ["Search tabs", "Ctrl + Shift + K"], ["Launch Codex in directories", "Ctrl + Shift + P"], ["Find in terminal", "Ctrl + Shift + F"], ["Switch to tab 1–9", "Alt + 1–9"], ["Previous / next tab", "Ctrl + Page Up / Down"], ["Rename tab", "Double-click tab"], ["Tab menu", "Right-click tab"], ["Close menu or dialog", "Escape"]]) {
         table.append(element("dt", "", action), element("dd", "", keys));
       }
       body.append(table, element("p", "subtle", "Other keys are sent to the terminal. Browser-reserved shortcuts may vary by operating system."));

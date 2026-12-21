@@ -69,10 +69,70 @@
           "threshold": 5
         }
       ]
+    },
+    {
+      "bead_id": "t1000-3ap",
+      "contract_sha256": "ea1e0b475ee18e0f1f7a881a22c612a1ea648d2517d454d52e15e0ebca1ad655",
+      "created_at_utc": "2026-12-21T16:36:15Z",
+      "implementer_id": "PinkShore",
+      "registered_at_utc": "2026-12-21T16:36:19Z",
+      "tier1": {
+        "baseline": 6,
+        "baseline_evidence": "{\"checks\": {\"gtk_screenshot_uri_and_image_target_hardening\": {\"no_stale_ok\": false, \"ok\": false, \"raw_ok\": false, \"uri_ok\": false}, \"keyboard_copy_shortcuts_and_ctrl_c_safety\": {\"clip_cc\": \"BEFORE_CC\", \"clip_csc\": \"BEFORE_CSC\", \"emitted_cc\": [[3]], \"ok\": false}, \"stubbed_write_text_recovery_and_honest_notice\": {\"actual_clip\": \"BEFORE_STUB\", \"notice_fail\": \"Selection copied\", \"ok\": false, \"selected\": \"ALPHA BETA\"}, \"web_image_drop_and_viewer_fencing\": {\"ok\": false}, \"web_screenshot_paste_single_and_chunked\": {\"ok\": false}, \"whitespace_and_scrollbar_guard\": {\"bar_ok\": false, \"clip_after_bar\": \"TOP_LINE\", \"clip_after_ws\": \"       \\n      \", \"ok\": false, \"ws_ok\": false}}, \"failed_paths\": 6, \"total_paths\": 6}",
+        "baseline_measured_at_utc": "2026-12-21T16:36:07Z",
+        "bound": 0,
+        "direction": "minimize",
+        "gaming_vectors": [
+          "Exercise real xterm 6, real Chromium/Brave clipboard APIs, real authenticated termdeck-web-server with private tmux, and real AttachTerminal without stubbing production behavior or weakening existing tests."
+        ],
+        "invariants": [
+          "Existing terminal-copy.test.mjs, check_web_terminal_copy.py, check_web_touch_scrollback.py (p95 <= 5ms), check_web_browser_e2e.py, and tests/test_terminal_paste_pipeline.py remain unmodified and pass; all frontend assets stay <= 65536 bytes."
+        ],
+        "math_definition": "Count of failed real-browser, authenticated-server, and GTK clipboard copy and screenshot-paste paths out of 6 deterministic scenarios.",
+        "measurement_cmd": "python3 scripts/check_web_clipboard_and_image_paste.py",
+        "metric_id": "t1000_clipboard_copy_and_image_paste_failures",
+        "metric_kind": "bounded_gap",
+        "target": 0,
+        "unit": "count"
+      },
+      "tier2_guardrails": [
+        {
+          "baseline": 4.6,
+          "direction": "minimize",
+          "measurement_cmd": "python3 scripts/check_web_touch_scrollback.py",
+          "metric_id": "terminal_write_p95_ms",
+          "threshold": 5.0
+        },
+        {
+          "baseline": 0,
+          "direction": "minimize",
+          "measurement_cmd": "npm test --prefix web/frontend",
+          "metric_id": "frontend_unit_test_failures",
+          "threshold": 0
+        },
+        {
+          "baseline": 0,
+          "direction": "minimize",
+          "measurement_cmd": "cargo test --manifest-path web/Cargo.toml --workspace --locked",
+          "metric_id": "rust_workspace_test_failures",
+          "threshold": 0
+        }
+      ]
     }
   ],
   "enforced_since": "2026-12-18T04:04:49Z",
   "iterations": {
+    "t1000-3ap": [
+      {
+        "evidence": "{\"checks\": {\"gtk_screenshot_uri_and_image_target_hardening\": {\"no_stale_ok\": true, \"ok\": true, \"raw_ok\": true, \"uri_ok\": true}, \"keyboard_copy_shortcuts_and_ctrl_c_safety\": {\"clip_cc\": \"GAMMA\", \"clip_csc\": \"BETA\", \"emitted_cc\": [], \"emitted_csc\": [], \"emitted_interrupt\": [[3]], \"ok\": true, \"sel_after_cc\": \"\"}, \"stubbed_write_text_recovery_and_honest_notice\": {\"actual_clip\": \"ALPHA BETA\", \"notice_fail\": \"Clipboard permission denied. Use the browser Copy command.\", \"ok\": true, \"part_a_recovered\": true, \"part_b_honest_and_manual\": true, \"selected\": \"ALPHA BETA\"}, \"web_image_drop_and_viewer_fencing\": {\"drop_ok\": true, \"http_ok\": true, \"ok\": true, \"statuses\": {\"bad_magic\": 400, \"no_csrf\": 403, \"viewer\": 409}, \"viewer_client_ok\": true}, \"web_screenshot_paste_single_and_chunked\": {\"ctrlv_ok\": true, \"excel_ok\": true, \"large_ok\": true, \"ok\": true, \"small_ok\": true}, \"whitespace_and_scrollbar_guard\": {\"bar_ok\": true, \"clip_after_bar\": \"EXTERNAL_CLIP_KEEP\", \"clip_after_ws\": \"PRIOR_CLIPBOARD_KEEP\", \"ok\": true, \"ws_ok\": true}}, \"failed_paths\": 0, \"total_paths\": 6}",
+        "measured_at_utc": "2026-12-21T16:45:23Z",
+        "meets_min_2x": true,
+        "multiple": "inf",
+        "note": "Hardened web copy, added chunked clipboard-image upload/paste/drop with WebSocket controller matching, and hardened GTK image paste",
+        "stretch_10x_met": true,
+        "value": 0.0
+      }
+    ],
     "t1000-history-1-3ml": [
       {
         "evidence": "menu ['Settings \u00b7 themes and fonts', 'New window', 'Rename window', 'Kill window permanently\u2026', 'Tab manager', 'Move tab to window\u2026', 'Show/hide Tabs pane', 'Search tabs', 'Hidden tabs', 'Find in terminal', 'Keyboard shortcuts']",
@@ -165,6 +225,20 @@
       "schema": "hill-climb.receipt.v1",
       "stretch_10x_met": true,
       "verifier_id": "SunnyBirch"
+    },
+    {
+      "achieved": 0.0,
+      "baseline": 6,
+      "bead_id": "t1000-3ap",
+      "contract_sha256": "ea1e0b475ee18e0f1f7a881a22c612a1ea648d2517d454d52e15e0ebca1ad655",
+      "evidence": "{\"checks\": {\"gtk_screenshot_uri_and_image_target_hardening\": {\"no_stale_ok\": true, \"ok\": true, \"raw_ok\": true, \"uri_ok\": true}, \"keyboard_copy_shortcuts_and_ctrl_c_safety\": {\"clip_cc\": \"GAMMA\", \"clip_csc\": \"BETA\", \"emitted_cc\": [], \"emitted_csc\": [], \"emitted_interrupt\": [[3]], \"ok\": true, \"sel_after_cc\": \"\"}, \"stubbed_write_text_recovery_and_honest_notice\": {\"actual_clip\": \"ALPHA BETA\", \"notice_fail\": \"Clipboard permission denied. Use the browser Copy command.\", \"ok\": true, \"part_a_recovered\": true, \"part_b_honest_and_manual\": true, \"selected\": \"ALPHA BETA\"}, \"web_image_drop_and_viewer_fencing\": {\"drop_ok\": true, \"http_ok\": true, \"ok\": true, \"statuses\": {\"bad_magic\": 400, \"no_csrf\": 403, \"viewer\": 409}, \"viewer_client_ok\": true}, \"web_screenshot_paste_single_and_chunked\": {\"ctrlv_ok\": true, \"excel_ok\": true, \"large_ok\": true, \"ok\": true, \"small_ok\": true}, \"whitespace_and_scrollbar_guard\": {\"bar_ok\": true, \"clip_after_bar\": \"EXTERNAL_CLIP_KEEP\", \"clip_after_ws\": \"PRIOR_CLIPBOARD_KEEP\", \"ok\": true, \"ws_ok\": true}}, \"failed_paths\": 0, \"total_paths\": 6}",
+      "iterations_count": 1,
+      "measured_at_utc": "2026-12-21T16:49:42Z",
+      "metric_id": "t1000_clipboard_copy_and_image_paste_failures",
+      "multiple": "inf",
+      "schema": "hill-climb.receipt.v1",
+      "stretch_10x_met": true,
+      "verifier_id": "ClipboardVerificationAuditor"
     }
   ],
   "schema": "hill-climb.ledger.v1"

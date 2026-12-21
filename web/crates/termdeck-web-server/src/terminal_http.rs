@@ -31,6 +31,7 @@ pub struct TerminalService {
     command_timeout: Duration,
     operation_slots: Arc<Semaphore>,
     pub(crate) output_journal_root: Option<PathBuf>,
+    pub(crate) clipboard_images: Option<Arc<crate::clipboard_image::ClipboardImageStore>>,
 }
 
 struct ControlState {
@@ -310,6 +311,7 @@ impl TerminalService {
         )?;
         Ok(Self {
             output_journal_root: None,
+            clipboard_images: None,
             owner_id,
             state: Arc::new(Mutex::new(ControlState {
                 registry,
@@ -324,6 +326,30 @@ impl TerminalService {
     pub(crate) fn with_output_journal(mut self, root: PathBuf) -> Self {
         self.output_journal_root = Some(root);
         self
+    }
+
+    pub(crate) fn with_clipboard_images(mut self, root: PathBuf) -> Self {
+        self.clipboard_images = Some(Arc::new(crate::clipboard_image::ClipboardImageStore::new(
+            root,
+        )));
+        self
+    }
+
+    pub async fn is_controller(
+        &self,
+        pane_id: &str,
+        device_id: &str,
+        now_unix_ms: u64,
+    ) -> Result<bool, TerminalError> {
+        let view = self.status(pane_id, device_id, now_unix_ms).await?;
+        if view.mine {
+            return Ok(true);
+        }
+        let ws_prefix = format!("{device_id}:ws-");
+        Ok(view
+            .controller_device_id
+            .as_deref()
+            .is_some_and(|owner| owner.starts_with(ws_prefix.as_str())))
     }
 
     pub async fn status(

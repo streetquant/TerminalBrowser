@@ -9,6 +9,7 @@
 //! mirrored state routes.
 
 mod auth_http;
+mod clipboard_image;
 mod machine_http;
 mod staging_http;
 mod tab_actions;
@@ -1298,11 +1299,19 @@ pub async fn serve(config: ServerConfig) -> Result<(), ServerError> {
         None => None,
     };
     let terminal = if auth.is_some() {
-        Some(Arc::new(TerminalService::new(
-            config.owner_id.clone(),
-            config.tmux_executable.clone(),
-            config.tmux_timeout.max(MIN_INTERACTIVE_TMUX_TIMEOUT),
-        )?.with_output_journal(config.database_path.parent().ok_or_else(|| std::io::Error::other("database parent missing"))?.join("durability"))))
+        let state_root = config
+            .database_path
+            .parent()
+            .ok_or_else(|| std::io::Error::other("database parent missing"))?;
+        Some(Arc::new(
+            TerminalService::new(
+                config.owner_id.clone(),
+                config.tmux_executable.clone(),
+                config.tmux_timeout.max(MIN_INTERACTIVE_TMUX_TIMEOUT),
+            )?
+            .with_output_journal(state_root.join("durability"))
+            .with_clipboard_images(state_root.join("clipboard-images")),
+        ))
     } else {
         None
     };
@@ -1490,6 +1499,10 @@ fn build_router(state: AppState) -> Router {
         .route(
             "/_termdeck/api/v1/windows/{slug}/panes/{pane_id}/input/key",
             axum::routing::post(terminal_input_key),
+        )
+        .route(
+            "/_termdeck/api/v1/windows/{slug}/panes/{pane_id}/clipboard-image",
+            axum::routing::post(terminal_clipboard_image),
         )
         .route(
             "/_termdeck/ws/v1/windows/{slug}/panes/{pane_id}",
@@ -3155,6 +3168,133 @@ async fn terminal_input_key(
     {
         Ok(value) => json_response(StatusCode::OK, &value),
         Err(error) => terminal_error_response(error),
+    }
+}
+
+async fn terminal_clipboard_image(
+    State(state): State<AppState>,
+    context: Option<Extension<SessionContext>>,
+    AxumPath((slug, pane_id)): AxumPath<(String, String)>,
+    request: Request,
+) -> Response {
+    use clipboard_image::{
+        ChunkOutcome, ClipboardImageError, MAX_CLIPBOARD_IMAGE_CHUNK_BYTES, valid_upload_id,
+    };
+
+    let (terminal, context) = match terminal_context(&state, context) {
+        Ok(value) => value,
+        Err(response) => return *response,
+    };
+    let Some(store) = terminal.clipboard_images.clone() else {
+        return json_error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "clipboard-image-unavailable",
+        );
+    };
+    let _pane = match resolve_pane(&state.cache, slug.as_str(), pane_id.as_str()) {
+        Ok(value) => value,
+        Err(response) => return *response,
+    };
+    let actor = controller_actor(&context);
+    match terminal
+        .is_controller(pane_id.as_str(), actor.as_str(), unix_ms())
+        .await
+    {
+        Ok(true) => {}
+        Ok(false) => return json_error_response(StatusCode::CONFLICT, "not-controller"),
+        Err(error) => return terminal_error_response(error),
+    }
+
+    let upload_id = match request.headers().get("x-termdeck-upload-id") {
+        Some(value) => match value.to_str() {
+            Ok(id) if valid_upload_id(id) => Some(id.to_owned()),
+            _ => return json_error_response(StatusCode::BAD_REQUEST, "invalid-upload-id"),
+        },
+        None => None,
+    };
+    let upload_offset = match request.headers().get("x-termdeck-upload-offset") {
+        Some(value) => match value.to_str().ok().and_then(|s| s.parse::<u64>().ok()) {
+            Some(offset) => Some(offset),
+            None => return json_error_response(StatusCode::BAD_REQUEST, "invalid-upload-offset"),
+        },
+        None => None,
+    };
+    let upload_final = match request.headers().get("x-termdeck-upload-final") {
+        Some(value) => match value.to_str() {
+            Ok("1") => Some(true),
+            Ok("0") => Some(false),
+            _ => return json_error_response(StatusCode::BAD_REQUEST, "invalid-upload-final"),
+        },
+        None => None,
+    };
+    if upload_id.is_none() && (upload_offset.is_some() || upload_final.is_some()) {
+        return json_error_response(StatusCode::BAD_REQUEST, "missing-upload-id");
+    }
+
+    let bytes = match axum::body::to_bytes(request.into_body(), MAX_CLIPBOARD_IMAGE_CHUNK_BYTES).await
+    {
+        Ok(value) => value,
+        Err(_) => return json_error_response(StatusCode::PAYLOAD_TOO_LARGE, "chunk-too-large"),
+    };
+    let now = unix_ms();
+    let owner_scope = format!("{}:{}", context.session_id().as_str(), pane_id);
+
+    let outcome = tokio::task::spawn_blocking(move || match upload_id {
+        Some(id) => store.append_chunk(
+            owner_scope.as_str(),
+            id.as_str(),
+            upload_offset.unwrap_or(0),
+            upload_final.unwrap_or(false),
+            bytes.as_ref(),
+            now,
+        ),
+        None => store.save_single(bytes.as_ref(), now).map(ChunkOutcome::Complete),
+    })
+    .await;
+
+    match outcome {
+        Ok(Ok(ChunkOutcome::Pending { received })) => json_response(
+            StatusCode::OK,
+            &serde_json::json!({
+                "schema": "termdeck.clipboard-image.v1",
+                "ok": true,
+                "received": received,
+            }),
+        ),
+        Ok(Ok(ChunkOutcome::Complete(saved))) => json_response(
+            StatusCode::OK,
+            &serde_json::json!({
+                "schema": "termdeck.clipboard-image.v1",
+                "ok": true,
+                "path": saved.path.to_string_lossy(),
+                "bytes": saved.bytes,
+                "media_type": saved.media_type,
+            }),
+        ),
+        Ok(Err(ClipboardImageError::Empty)) => {
+            json_error_response(StatusCode::BAD_REQUEST, "empty-image")
+        }
+        Ok(Err(ClipboardImageError::UnsupportedFormat)) => {
+            json_error_response(StatusCode::BAD_REQUEST, "unsupported-image-format")
+        }
+        Ok(Err(ClipboardImageError::TooLarge)) => {
+            json_error_response(StatusCode::PAYLOAD_TOO_LARGE, "image-too-large")
+        }
+        Ok(Err(ClipboardImageError::InvalidUploadId)) => {
+            json_error_response(StatusCode::BAD_REQUEST, "invalid-upload-id")
+        }
+        Ok(Err(ClipboardImageError::OffsetMismatch { .. })) => {
+            json_error_response(StatusCode::CONFLICT, "upload-offset-mismatch")
+        }
+        Ok(Err(ClipboardImageError::UploadNotFound)) => {
+            json_error_response(StatusCode::NOT_FOUND, "upload-not-found")
+        }
+        Ok(Err(ClipboardImageError::TooManyUploads)) => {
+            json_error_response(StatusCode::TOO_MANY_REQUESTS, "too-many-uploads")
+        }
+        Ok(Err(ClipboardImageError::Io(_))) | Err(_) => {
+            json_error_response(StatusCode::INTERNAL_SERVER_ERROR, "clipboard-image-failed")
+        }
     }
 }
 
@@ -7034,6 +7174,169 @@ mod auth_integration_tests {
             let mut req = request(Method::GET,"/_termdeck/api/v1/windows/random/panes/other-tab/recording",Body::empty());
             req.headers_mut().insert(header::COOKIE,cookies.header);
             assert_error(call(&router,req).await,StatusCode::NOT_FOUND,"pane-not-found").await;
+        });
+    }
+
+    #[test]
+    fn clipboard_image_upload_enforces_auth_csrf_controller_and_chunking() {
+        runtime().block_on(async {
+            let mut fixture = fixture(&["Controller", "Viewer"]);
+            let clip_root = fixture._directory.path().join("clipboard-images");
+            fixture.state.terminal = Some(Arc::new(
+                super::TerminalService::new(
+                    id(OwnerId::new("owner-test")),
+                    PathBuf::from("/absent-tmux"),
+                    Duration::from_millis(10),
+                )
+                .unwrap_or_else(|error| panic!("terminal fixture: {error}"))
+                .with_clipboard_images(clip_root.clone()),
+            ));
+            let router = build_router(fixture.state.clone());
+            let path = "/_termdeck/api/v1/windows/random/panes/pane-one/clipboard-image";
+            let png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDRsample-png-payload";
+
+            // Unauthenticated rejected.
+            let unauth = unsafe_request(Method::POST, path, Body::from(png.as_slice()), None, false);
+            assert_eq!(call(&router, unauth).await.status(), StatusCode::UNAUTHORIZED);
+
+            let controller = pair(&router, fixture.invitations[0].as_str()).await;
+            let viewer = pair(&router, fixture.invitations[1].as_str()).await;
+
+            // Missing CSRF rejected.
+            let no_csrf = unsafe_request(
+                Method::POST,
+                path,
+                Body::from(png.as_slice()),
+                Some(&controller),
+                false,
+            );
+            assert_eq!(call(&router, no_csrf).await.status(), StatusCode::FORBIDDEN);
+
+            // Non-controller rejected (409 Conflict).
+            let not_ctrl = unsafe_request(
+                Method::POST,
+                path,
+                Body::from(png.as_slice()),
+                Some(&controller),
+                true,
+            );
+            assert_error(call(&router, not_ctrl).await, StatusCode::CONFLICT, "not-controller").await;
+
+            // Acquire control for controller device.
+            let mut acq = unsafe_request(
+                Method::POST,
+                "/_termdeck/api/v1/windows/random/panes/pane-one/control",
+                Body::from(r#"{"takeover":true}"#),
+                Some(&controller),
+                true,
+            );
+            acq.headers_mut().insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json"),
+            );
+            assert_eq!(call(&router, acq).await.status(), StatusCode::OK);
+
+            // Passive viewer still rejected (409 Conflict).
+            let viewer_post = unsafe_request(
+                Method::POST,
+                path,
+                Body::from(png.as_slice()),
+                Some(&viewer),
+                true,
+            );
+            assert_error(call(&router, viewer_post).await, StatusCode::CONFLICT, "not-controller").await;
+
+            // Invalid magic bytes rejected (400).
+            let bad = unsafe_request(
+                Method::POST,
+                path,
+                Body::from(&b"NOT_AN_IMAGE"[..]),
+                Some(&controller),
+                true,
+            );
+            assert_error(
+                call(&router, bad).await,
+                StatusCode::BAD_REQUEST,
+                "unsupported-image-format",
+            )
+            .await;
+
+            // Oversized single chunk (>1 MiB) rejected (413).
+            let mut oversized = vec![0x42_u8; super::clipboard_image::MAX_CLIPBOARD_IMAGE_CHUNK_BYTES + 1];
+            oversized[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+            let too_big = unsafe_request(
+                Method::POST,
+                path,
+                Body::from(oversized),
+                Some(&controller),
+                true,
+            );
+            assert_eq!(call(&router, too_big).await.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+            // Valid single-shot PNG upload succeeds with 0600 file on disk + forwarded prefix works.
+            let mut ok_req = unsafe_request(
+                Method::POST,
+                path,
+                Body::from(png.as_slice()),
+                Some(&controller),
+                true,
+            );
+            ok_req
+                .headers_mut()
+                .insert("x-forwarded-prefix", HeaderValue::from_static("/t1000"));
+            ok_req
+                .headers_mut()
+                .insert("x-forwarded-proto", HeaderValue::from_static("https"));
+            ok_req
+                .headers_mut()
+                .insert("x-forwarded-host", HeaderValue::from_static("maxchat.semiotech.org"));
+            let ok_json = expect_json(call(&router, ok_req).await, StatusCode::OK).await;
+            assert_eq!(ok_json["ok"], true);
+            assert_eq!(ok_json["media_type"], "image/png");
+            let saved_path = PathBuf::from(ok_json["path"].as_str().unwrap());
+            assert!(saved_path.starts_with(&clip_root));
+            assert_eq!(fs::read(&saved_path).unwrap(), png);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(
+                    fs::metadata(&saved_path).unwrap().permissions().mode() & 0o777,
+                    0o600
+                );
+            }
+
+            // Chunked >1.2 MiB PNG upload succeeds across two 1 MiB-bounded requests.
+            let mut big_png = vec![0x7a_u8; 1_250_000];
+            big_png[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+            let upload_id = "00112233445566778899aabbccddeeff";
+            let mut c1 = unsafe_request(
+                Method::POST,
+                path,
+                Body::from(big_png[..1_000_000].to_vec()),
+                Some(&controller),
+                true,
+            );
+            c1.headers_mut().insert("x-termdeck-upload-id", HeaderValue::from_static(upload_id));
+            c1.headers_mut().insert("x-termdeck-upload-offset", HeaderValue::from_static("0"));
+            c1.headers_mut().insert("x-termdeck-upload-final", HeaderValue::from_static("0"));
+            let r1 = expect_json(call(&router, c1).await, StatusCode::OK).await;
+            assert_eq!(r1["received"], 1_000_000);
+
+            let mut c2 = unsafe_request(
+                Method::POST,
+                path,
+                Body::from(big_png[1_000_000..].to_vec()),
+                Some(&controller),
+                true,
+            );
+            c2.headers_mut().insert("x-termdeck-upload-id", HeaderValue::from_static(upload_id));
+            c2.headers_mut().insert("x-termdeck-upload-offset", HeaderValue::from_static("1000000"));
+            c2.headers_mut().insert("x-termdeck-upload-final", HeaderValue::from_static("1"));
+            let r2 = expect_json(call(&router, c2).await, StatusCode::OK).await;
+            assert_eq!(r2["ok"], true);
+            assert_eq!(r2["bytes"], 1_250_000);
+            let big_path = PathBuf::from(r2["path"].as_str().unwrap());
+            assert_eq!(fs::read(&big_path).unwrap(), big_png);
         });
     }
 

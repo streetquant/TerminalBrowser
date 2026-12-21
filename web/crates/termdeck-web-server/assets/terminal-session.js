@@ -42,8 +42,6 @@ window.T1000TerminalSession = (() => {
     });
     Object.defineProperty(host, "termdeckTerminal", {configurable: true, value: terminalApi, writable: false});
 
-    const disposeCopy = window.T1000TerminalCopy.install(host, terminalApi);
-
     let socket = null;
     let ready = false;
     let mine = false;
@@ -93,6 +91,10 @@ window.T1000TerminalSession = (() => {
 
     let archiveMode = false;
     let archiveRequest = 0;
+    const disposeCopy = window.T1000TerminalCopy.install(host, terminalApi, {
+      isController: () => active && ready && mine && socketOpen() && !archiveMode && streamAllowed(),
+      uploadImageUrl: () => appPath(`/_termdeck/api/v1/windows/${encodeURIComponent(windowSlug)}/panes/${encodeURIComponent(paneId)}/clipboard-image`),
+    });
     const recordingControls = document.createElement("div");
     const recordingButton = document.createElement("button");
     recordingButton.textContent = "Saved output";
