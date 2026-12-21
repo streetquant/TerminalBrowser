@@ -259,7 +259,60 @@ window.T1000TerminalCopy = {
         selectionStart = {x: event.clientX, y: event.clientY};
       }
     };
+    // Mouse-reporting apps (codex, agy, omp) disable xterm selection, so a plain
+    // drag would never reach this clipboard. Track the drag ourselves and mirror it
+    // as an xterm range selection; the app still receives its own mouse reports.
+    // Those reports count as user input and clear xterm's selection, so the range
+    // is re-applied after each event and again just before the copy on release.
+    const DRAG_SELECT_PX = 4;
+    let dragSel = null;
+    const mouseReporting = () => {
+      const mode = terminalApi.terminal?.modes?.mouseTrackingMode;
+      return typeof mode === "string" && mode !== "none";
+    };
+    const cellAt = (x, y) => {
+      const terminal = terminalApi.terminal;
+      const screen = terminal?.element?.querySelector?.(".xterm-screen");
+      const rect = screen?.getBoundingClientRect?.();
+      if (!rect || !(rect.width > 0) || !(rect.height > 0) || !(terminal.cols > 0) || !(terminal.rows > 0)) return null;
+      const col = Math.max(0, Math.min(terminal.cols - 1, Math.floor((x - rect.left) / (rect.width / terminal.cols))));
+      const line = Math.max(0, Math.min(terminal.rows - 1, Math.floor((y - rect.top) / (rect.height / terminal.rows))));
+      return {col, row: line + (terminal.buffer?.active?.viewportY || 0)};
+    };
+    const applyDragSelection = () => {
+      if (!dragSel || !dragSel.active || !dragSel.end || disposed) return;
+      const terminal = terminalApi.terminal;
+      if (typeof terminal?.select !== "function") return;
+      let [from, to] = [dragSel.start, dragSel.end];
+      if (to.row < from.row || (to.row === from.row && to.col < from.col)) [from, to] = [to, from];
+      terminal.select(from.col, from.row, (to.row - from.row) * terminal.cols + (to.col - from.col) + 1);
+    };
+    const dragDown = event => {
+      dragSel = null;
+      if (disposed || event.button !== 0 || event.shiftKey || event.altKey || event.ctrlKey || event.metaKey) return;
+      if (!mouseReporting() || event.target?.closest?.(NON_SELECT_TARGET)) return;
+      const start = cellAt(event.clientX, event.clientY);
+      if (start) dragSel = {x: event.clientX, y: event.clientY, start, end: null, active: false};
+    };
+    const dragMove = event => {
+      if (!dragSel || disposed) return;
+      if (typeof event.buttons === "number" && !(event.buttons & 1)) { dragSel = null; return; }
+      if (!dragSel.active && Math.abs(event.clientX - dragSel.x) <= DRAG_SELECT_PX
+          && Math.abs(event.clientY - dragSel.y) <= DRAG_SELECT_PX) return;
+      const end = cellAt(event.clientX, event.clientY);
+      if (!end) return;
+      dragSel.active = true;
+      dragSel.end = end;
+      // After xterm's own listeners have forwarded this report to the app.
+      window.setTimeout(applyDragSelection, 0);
+    };
     const finishSelection = event => {
+      if (dragSel?.active) {
+        const end = cellAt(event.clientX, event.clientY);
+        if (end) dragSel.end = end;
+        applyDragSelection();
+      }
+      dragSel = null;
       if (!selectionStart || event.button !== 0) return;
       const selectedByDrag = Math.abs(event.clientX - selectionStart.x) > 3
         || Math.abs(event.clientY - selectionStart.y) > 3;
@@ -559,6 +612,8 @@ window.T1000TerminalCopy = {
 
     host.addEventListener("pointerdown", selectionDown);
     host.addEventListener("mousedown", selectionDown);
+    host.addEventListener("mousedown", dragDown, true);
+    window.addEventListener("mousemove", dragMove, true);
     if (typeof options.uploadImageUrl === "function") {
       host.addEventListener("paste", onPaste, true);
       host.addEventListener("dragover", onDragOver);
@@ -575,6 +630,8 @@ window.T1000TerminalCopy = {
       window.clearTimeout(copyNoticeTimer);
       host.removeEventListener("pointerdown", selectionDown);
       host.removeEventListener("mousedown", selectionDown);
+      host.removeEventListener("mousedown", dragDown, true);
+      window.removeEventListener("mousemove", dragMove, true);
       if (typeof options.uploadImageUrl === "function") {
         host.removeEventListener("paste", onPaste, true);
         host.removeEventListener("dragover", onDragOver);

@@ -160,6 +160,48 @@
           "threshold": 5.0
         }
       ]
+    },
+    {
+      "bead_id": "t1000-a7u",
+      "contract_sha256": "6d3bb22576c2b0c8fb32697259a99426dcee6e1af7ea94527a6f2abd77d939ff",
+      "created_at_utc": "2026-12-21T18:23:04Z",
+      "implementer_id": "PinkShore",
+      "registered_at_utc": "2026-12-21T18:23:04Z",
+      "tier1": {
+        "baseline": 1,
+        "baseline_evidence": "{\"plain_drag_copies\": {\"ok\": false, \"selection\": \"\", \"clipboard\": \"BEFORE_MOUSE_MODE\"}, \"click_reaches_app\": {\"ok\": true}, \"drag_reaches_app\": {\"ok\": true, \"presses\": 1, \"motion\": 11, \"releases\": 1}, \"no_shift_report_leak\": {\"ok\": true}, \"shift_drag_copies_once\": {\"ok\": true}} failed_paths 1 of 5",
+        "baseline_measured_at_utc": "2026-12-21T18:22:40Z",
+        "bound": 0,
+        "direction": "minimize",
+        "gaming_vectors": [
+          "Real xterm 6 in real Brave with a real X11 clipboard read by xclip; mouse reports captured from terminal.onData."
+        ],
+        "invariants": [
+          "Existing frontend tests, check_web_terminal_copy.py, check_web_clipboard_and_image_paste.py, check_web_clipboard_followup.py, touch scrollback p95<=5ms stay green; assets <=65536 bytes."
+        ],
+        "math_definition": "Count of failed real-Brave paths out of 5 for mouse-reporting terminals: plain drag copies, click and drag still reach the app, no Shift report leaks, Shift+drag unchanged.",
+        "measurement_cmd": "env -u DISPLAY -u WAYLAND_DISPLAY xvfb-run -a python3 scripts/check_web_mouse_mode_drag_copy.py",
+        "metric_id": "t1000_mouse_mode_plain_drag_copy_failures",
+        "metric_kind": "bounded_gap",
+        "target": 0,
+        "unit": "count"
+      },
+      "tier2_guardrails": [
+        {
+          "baseline": 0,
+          "direction": "minimize",
+          "measurement_cmd": "node --test web/frontend/test/*.test.mjs",
+          "metric_id": "frontend_unit_test_failures",
+          "threshold": 0
+        },
+        {
+          "baseline": 5.0,
+          "direction": "minimize",
+          "measurement_cmd": "python3 scripts/check_web_touch_scrollback.py",
+          "metric_id": "terminal_write_p95_ms",
+          "threshold": 5.0
+        }
+      ]
     }
   ],
   "enforced_since": "2026-12-18T04:04:49Z",
@@ -171,6 +213,17 @@
         "meets_min_2x": true,
         "multiple": "inf",
         "note": "Hardened web copy, added chunked clipboard-image upload/paste/drop with WebSocket controller matching, and hardened GTK image paste",
+        "stretch_10x_met": true,
+        "value": 0.0
+      }
+    ],
+    "t1000-a7u": [
+      {
+        "evidence": "failed_paths: 0 total_paths: 5 (plain_drag_copies ok selection=MOUSE_MODE_TO clipboard=MOUSE_MODE_TO; click/drag still reach app; no shift report leak; shift drag ok); node 110/110; followup 0/4; 6-path 0/6; e2e exit 0; scrollback p95 4.4ms",
+        "measured_at_utc": "2026-12-21T18:27:27Z",
+        "meets_min_2x": true,
+        "multiple": "inf",
+        "note": "range-select mirror of plain drag in mouse-reporting mode",
         "stretch_10x_met": true,
         "value": 0.0
       }
