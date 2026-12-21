@@ -152,7 +152,7 @@ def main():
     with sync_playwright() as playwright:
         for name in names:
             browser = playwright.chromium.launch(
-                executable_path="/usr/bin/brave", headless=False,
+                executable_path=os.environ.get("BROWSER_EXE", "/usr/bin/brave"), headless=False,
                 args=["--no-sandbox", "--disable-dev-shm-usage"],
             )
             try:
