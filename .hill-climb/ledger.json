@@ -118,6 +118,48 @@
           "threshold": 0
         }
       ]
+    },
+    {
+      "bead_id": "t1000-nfn",
+      "contract_sha256": "6e7b8358d7abd3a25c66ce87496cfc395b1d25ea39bf430cd7e40dfcf0a27fc3",
+      "created_at_utc": "2026-12-21T17:42:35Z",
+      "implementer_id": "PinkShore",
+      "registered_at_utc": "2026-12-21T17:42:35Z",
+      "tier1": {
+        "baseline": 3,
+        "baseline_evidence": "{\"checks\": {\"ctrl_shift_v_image\": {\"ok\": false, \"uploads\": [], \"pasted\": []}, \"ctrl_v_image\": {\"ok\": true}, \"osc52_copy\": {\"ok\": false, \"clipboard\": \"BEFORE_OSC52\"}, \"exec_ok_not_denied\": {\"ok\": false, \"notice\": \"Clipboard permission denied. Use the browser Copy command.\", \"clipboard\": \"EXEC_OK_TOKE\"}}, \"failed_paths\": 3, \"total_paths\": 4}",
+        "baseline_measured_at_utc": "2026-12-21T17:42:10Z",
+        "bound": 0,
+        "direction": "minimize",
+        "gaming_vectors": [
+          "Use real xterm 6, real Brave and a real X11 clipboard read by xclip; never stub execCommand or the clipboard owner."
+        ],
+        "invariants": [
+          "Existing frontend tests, check_web_terminal_copy.py, check_web_clipboard_and_image_paste.py, touch scrollback p95<=5ms stay green; assets <=65536 bytes."
+        ],
+        "math_definition": "Count of failed real-Brave paths out of 4 (Ctrl+Shift+V image, Ctrl+V image regression guard, OSC 52 app copy, execCommand-success-but-writeText-rejected honest notice).",
+        "measurement_cmd": "env -u DISPLAY -u WAYLAND_DISPLAY xvfb-run -a python3 scripts/check_web_clipboard_followup.py",
+        "metric_id": "t1000_clipboard_followup_ctrlshiftv_osc52_denied_failures",
+        "metric_kind": "bounded_gap",
+        "target": 0,
+        "unit": "count"
+      },
+      "tier2_guardrails": [
+        {
+          "baseline": 0,
+          "direction": "minimize",
+          "measurement_cmd": "node --test web/frontend/test/*.test.mjs",
+          "metric_id": "frontend_unit_test_failures",
+          "threshold": 0
+        },
+        {
+          "baseline": 4.4,
+          "direction": "minimize",
+          "measurement_cmd": "python3 scripts/check_web_touch_scrollback.py",
+          "metric_id": "terminal_write_p95_ms",
+          "threshold": 5.0
+        }
+      ]
     }
   ],
   "enforced_since": "2026-12-18T04:04:49Z",
@@ -140,6 +182,17 @@
         "meets_min_2x": true,
         "multiple": "inf",
         "note": "Chromium rendered workspace actions now have all seven entries absent. Confirm shortcut and dialogs separately.",
+        "stretch_10x_met": true,
+        "value": 0.0
+      }
+    ],
+    "t1000-nfn": [
+      {
+        "evidence": "failed_paths: 0 total_paths: 4 (ctrl_shift_v_image ok, ctrl_v_image ok, osc52_copy ok clipboard=OSC52_SECRET_FROM_APP, exec_ok_not_denied ok); frontend node tests 105/105; prior 6-path verifier 0/6; browser e2e exit 0; touch scrollback p95 5ms",
+        "measured_at_utc": "2026-12-21T17:48:43Z",
+        "meets_min_2x": true,
+        "multiple": "inf",
+        "note": "OSC52 handler, Ctrl+Shift+V Clipboard API fallback, honest exec-ok notice",
         "stretch_10x_met": true,
         "value": 0.0
       }

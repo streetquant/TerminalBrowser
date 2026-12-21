@@ -50,6 +50,7 @@ window.T1000TerminalCopy = {
     let lastCopyText = "";
     let copyAttemptId = 0;
     let clipboardWritePermission = "prompt";
+    let retryText = "";
 
     const queryPermission = name => {
       try {
@@ -161,11 +162,13 @@ window.T1000TerminalCopy = {
       });
     };
 
-    const copySelection = () => {
+    const copySelection = override => {
       if (disposed) return false;
-      const selected = terminalApi.selection();
+      const fromApp = typeof override === "string";
+      const selected = fromApp ? override : terminalApi.selection();
       if (!selected || !selected.trim()) return false;
       lastCopyText = selected;
+      retryText = fromApp ? override : "";
       const attempt = ++copyAttemptId;
       hideManualPanel(false);
       if (!window.isSecureContext || typeof navigator.clipboard?.writeText !== "function") {
@@ -196,24 +199,55 @@ window.T1000TerminalCopy = {
         }
         return true;
       }
+      let execOk = false;
       if (clipboardWritePermission !== "denied" && selected.length <= MAX_SYNC_EXEC_COPY_BYTES) {
-        syncExecCopy(selected);
+        execOk = syncExecCopy(selected);
       }
       Promise.resolve(pending).then(
         () => {
           if (disposed || attempt !== copyAttemptId) return;
           verifyClipboardIfGranted(selected, attempt);
         },
-        denied,
+        () => {
+          // Firefox rejects writeText without activation although the
+          // synchronous copy already reached the clipboard: report truthfully.
+          if (execOk && !disposed && attempt === copyAttemptId) showCopyNotice("Selection copied", false, false);
+          else denied();
+        },
       );
       return true;
     };
 
     const onManualClick = () => showManualPanel();
     const onManualClose = () => hideManualPanel(true);
-    copyRetry.addEventListener("click", copySelection);
+    const onRetryClick = () => { copySelection(retryText || undefined); };
+    copyRetry.addEventListener("click", onRetryClick);
     copyManual.addEventListener("click", onManualClick);
     manualClose.addEventListener("click", onManualClose);
+
+    // Mouse-reporting apps (codex, agy, omp, tmux) copy through OSC 52, which
+    // xterm ignores unless handled. Write-only: queries are never answered.
+    const MAX_OSC52_BASE64 = 1400000;
+    const handleOsc52 = data => {
+      if (disposed || typeof data !== "string") return;
+      if (typeof options.isController === "function" && !options.isController()) return;
+      const split = data.indexOf(";");
+      const payload = split < 0 ? "" : data.slice(split + 1);
+      if (!payload || payload === "?" || payload.length > MAX_OSC52_BASE64) return;
+      let text;
+      try {
+        const binary = atob(payload);
+        const bytes = new Uint8Array(binary.length);
+        for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+        text = new TextDecoder().decode(bytes);
+      } catch (_ignored) { return; }
+      if (text.trim()) copySelection(text);
+    };
+    let oscHandler = null;
+    const oscParser = terminalApi.terminal?.parser;
+    if (oscParser && typeof oscParser.registerOscHandler === "function") {
+      oscHandler = oscParser.registerOscHandler(52, data => { handleOsc52(data); return true; });
+    }
 
     const cancelSelection = () => {
       selectionStart = null;
@@ -278,8 +312,8 @@ window.T1000TerminalCopy = {
           }
           return true;
         }
-        // On non-Mac, let Ctrl+V reach the browser so native paste delivers text and screenshots.
-        if (!isMac && event.ctrlKey && !event.shiftKey && !event.altKey && !event.metaKey && key === "v") {
+        // On non-Mac, let Ctrl+V and Ctrl+Shift+V reach the browser so native paste runs.
+        if (!isMac && event.ctrlKey && !event.altKey && !event.metaKey && key === "v") {
           return false;
         }
         return true;
@@ -466,12 +500,33 @@ window.T1000TerminalCopy = {
       return found;
     };
 
+    const readClipboardApiImages = async () => {
+      if (typeof navigator.clipboard?.read !== "function") return [];
+      const found = [];
+      for (const item of await navigator.clipboard.read()) {
+        const type = (item.types || []).find(value => typeof value === "string" && value.startsWith("image/"));
+        if (type) found.push(await item.getType(type));
+      }
+      return found;
+    };
+
     const onPaste = event => {
       if (disposed || typeof options.uploadImageUrl !== "function") return;
       const data = event.clipboardData;
       if (!data) return;
       const images = extractClipboardImages(data);
-      if (!images.length) return;
+      if (!images.length) {
+        // Ctrl+Shift+V pastes plain text only: browsers hide an image-only
+        // clipboard from the event, so read it through the Clipboard API.
+        const bare = typeof data.getData === "function" ? (data.getData("text/plain") || "") : "";
+        if (!bare.trim() && typeof navigator.clipboard?.read === "function") {
+          readClipboardApiImages().then(
+            files => { if (files.length) void uploadAndPasteImages(files.slice(0, MAX_DROP_IMAGES)); },
+            () => showCopyNotice("Browser blocked screenshot paste. Allow clipboard access or press Ctrl+V.", false, false),
+          );
+        }
+        return;
+      }
       const plainText = typeof data.getData === "function" ? (data.getData("text/plain") || "") : "";
       const trimmed = plainText.trim();
       // Preserve rich-text / spreadsheet pastes (e.g. Excel) that place both real text and an image preview.
@@ -532,7 +587,8 @@ window.T1000TerminalCopy = {
       if (hasKeyHandler) {
         terminalApi.terminal.attachCustomKeyEventHandler(() => true);
       }
-      copyRetry.removeEventListener("click", copySelection);
+      copyRetry.removeEventListener("click", onRetryClick);
+      try { oscHandler?.dispose?.(); } catch (_ignored) {}
       copyManual.removeEventListener("click", onManualClick);
       manualClose.removeEventListener("click", onManualClose);
       copyNotice.remove();
