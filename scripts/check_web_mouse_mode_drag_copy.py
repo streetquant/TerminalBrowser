@@ -5,7 +5,10 @@ Paths (failed_paths is the hill-climb metric):
   plain_drag_copies          Plain drag while the app has mouse tracking (1003+1006) selects and the
                              real X11 clipboard holds exactly the selection.
   click_reaches_app          A plain click sends press+release to the app and selects/copies nothing.
-  drag_reaches_app           The same drag still reports press, motion and release to the app.
+  drag_not_reported_to_app   The same drag is never reported to the app (no button press, drag motion
+                             or release): TermDeck owns selection and copy, the app's own copy never runs.
+  wheel_reaches_app          A wheel gesture still reports wheel events to the app.
+  click_after_drag_works     A click right after a drag still reaches the app (no stuck state).
   no_shift_report_leak       No mouse report carries the Shift modifier bit (the forced selection must
                              never be reported to the app as a shift-press).
   shift_drag_copies_once     Shift+drag still copies the selection (existing behaviour).
@@ -18,6 +21,7 @@ import os
 import re
 import subprocess
 import threading
+import time
 from pathlib import Path
 
 from playwright.sync_api import sync_playwright
@@ -73,6 +77,10 @@ def xclip_get():
 
 def xclip_set(text):
     subprocess.run(["xclip", "-i", "-selection", "clipboard"], input=text, text=True, check=True)
+    for _ in range(20):
+        if xclip_get() == text:
+            return
+        time.sleep(0.05)
 
 
 def reports(page):
@@ -121,6 +129,21 @@ def check(browser, port, name):
             ok = bool(presses) and bool(releases) and not page.evaluate("api.selection()") \
                 and xclip_get() == "BEFORE_MOUSE_MODE"
             return {"ok": ok, "reports": seen[:6], "selection": page.evaluate("api.selection()")}
+        if name == "wheel_reaches_app":
+            page.mouse.move(box["x"] + cell * 3.5, box["y"] + row * 0.5)
+            page.mouse.wheel(0, -240)
+            page.wait_for_timeout(500)
+            wheel = [r for r in reports(page) if r[0] in (64, 65)]
+            return {"ok": bool(wheel), "wheel_reports": len(wheel)}
+        if name == "click_after_drag_works":
+            drag(page, box, cell, row)
+            before = len(reports(page))
+            page.mouse.click(box["x"] + cell * 3.5, box["y"] + row * 1.5)
+            page.wait_for_timeout(500)
+            tail = reports(page)[before:]
+            presses = [r for r in tail if r[3] == "M" and r[0] == 0]
+            releases = [r for r in tail if r[3] == "m"]
+            return {"ok": len(presses) == 1 and len(releases) == 1, "presses": len(presses), "releases": len(releases)}
         shift = name == "shift_drag_copies_once"
         drag(page, box, cell, row, shift=shift)
         selection = page.evaluate("api.selection()")
@@ -129,12 +152,9 @@ def check(browser, port, name):
         if name in ("plain_drag_copies", "shift_drag_copies_once"):
             ok = bool(selection) and "MOUSE" in selection and clipboard == selection
             return {"ok": ok, "selection": selection, "clipboard": clipboard}
-        if name == "drag_reaches_app":
-            presses = [r for r in seen if r[3] == "M" and r[0] == 0]
-            motion = [r for r in seen if r[3] == "M" and r[0] >= 32]
-            releases = [r for r in seen if r[3] == "m"]
-            return {"ok": len(presses) >= 1 and len(motion) >= 3 and len(releases) >= 1,
-                    "presses": len(presses), "motion": len(motion), "releases": len(releases)}
+        if name == "drag_not_reported_to_app":
+            buttoned = [r for r in seen if (r[3] == "M" and (r[0] & 3) != 3 and (r[0] < 64)) or r[3] == "m"]
+            return {"ok": not buttoned and bool(selection), "button_reports": buttoned[:6], "total": len(seen)}
         if name == "no_shift_report_leak":
             leaked = [r for r in seen if r[0] & 4]
             return {"ok": not leaked and bool(seen), "leaked": leaked[:5], "total": len(seen)}
@@ -144,10 +164,14 @@ def check(browser, port, name):
 
 
 def main():
+    import argparse
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--contract", default="", help="label of the bead whose contract measures this run")
+    parser.parse_args()
     server = serve()
     port = server.server_address[1]
-    names = ["plain_drag_copies", "click_reaches_app", "drag_reaches_app",
-             "no_shift_report_leak", "shift_drag_copies_once"]
+    names = ["plain_drag_copies", "click_reaches_app", "drag_not_reported_to_app",
+             "no_shift_report_leak", "shift_drag_copies_once", "wheel_reaches_app", "click_after_drag_works"]
     checks = {}
     with sync_playwright() as playwright:
         for name in names:

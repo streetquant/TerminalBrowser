@@ -259,16 +259,19 @@ window.T1000TerminalCopy = {
         selectionStart = {x: event.clientX, y: event.clientY};
       }
     };
-    // Mouse-reporting apps (codex, agy, omp) disable xterm selection, so a plain
-    // drag would never reach this clipboard. Track the drag ourselves and mirror it
-    // as an xterm range selection; the app still receives its own mouse reports.
-    // Those reports count as user input and clear xterm's selection, so the range
-    // is re-applied after each event and again just before the copy on release.
+    // Mouse-reporting apps (codex, agy, omp) run their own selection and copy,
+    // which lands on the server's clipboard rather than this browser's. In that
+    // mode TermDeck owns a plain left drag: the press is held back from the app,
+    // a drag becomes an xterm range selection copied on release and is never
+    // reported, and a plain click replays press then release so TUI clicks work.
     const DRAG_SELECT_PX = 4;
-    let dragSel = null;
+    let press = null;
+    let replaying = false;
+    // Only apps that track motion (1002/1003) run their own drag selection. Click-only
+    // reporting (1000, plain tmux mouse) keeps forwarding press and release unchanged.
     const mouseReporting = () => {
       const mode = terminalApi.terminal?.modes?.mouseTrackingMode;
-      return typeof mode === "string" && mode !== "none";
+      return mode === "drag" || mode === "any";
     };
     const cellAt = (x, y) => {
       const terminal = terminalApi.terminal;
@@ -279,40 +282,62 @@ window.T1000TerminalCopy = {
       const line = Math.max(0, Math.min(terminal.rows - 1, Math.floor((y - rect.top) / (rect.height / terminal.rows))));
       return {col, row: line + (terminal.buffer?.active?.viewportY || 0)};
     };
-    const applyDragSelection = () => {
-      if (!dragSel || !dragSel.active || !dragSel.end || disposed) return;
+    const selectRange = (start, end) => {
       const terminal = terminalApi.terminal;
-      if (typeof terminal?.select !== "function") return;
-      let [from, to] = [dragSel.start, dragSel.end];
+      if (disposed || !start || !end || typeof terminal?.select !== "function") return;
+      let [from, to] = [start, end];
       if (to.row < from.row || (to.row === from.row && to.col < from.col)) [from, to] = [to, from];
       terminal.select(from.col, from.row, (to.row - from.row) * terminal.cols + (to.col - from.col) + 1);
     };
-    const dragDown = event => {
-      dragSel = null;
-      if (disposed || event.button !== 0 || event.shiftKey || event.altKey || event.ctrlKey || event.metaKey) return;
+    const pressDown = event => {
+      press = null;
+      if (replaying || disposed || event.button !== 0 || event.shiftKey || event.altKey || event.ctrlKey || event.metaKey) return;
       if (!mouseReporting() || event.target?.closest?.(NON_SELECT_TARGET)) return;
-      const start = cellAt(event.clientX, event.clientY);
-      if (start) dragSel = {x: event.clientX, y: event.clientY, start, end: null, active: false};
+      const cell = cellAt(event.clientX, event.clientY);
+      if (!cell) return;
+      press = {x: event.clientX, y: event.clientY, target: event.target, cell, end: cell, dragging: false, detail: event.detail || 1};
+      event.stopImmediatePropagation();
+      event.preventDefault?.();
+      terminalApi.focus?.();
     };
-    const dragMove = event => {
-      if (!dragSel || disposed) return;
-      if (typeof event.buttons === "number" && !(event.buttons & 1)) { dragSel = null; return; }
-      if (!dragSel.active && Math.abs(event.clientX - dragSel.x) <= DRAG_SELECT_PX
-          && Math.abs(event.clientY - dragSel.y) <= DRAG_SELECT_PX) return;
+    const pressMove = event => {
+      if (!press || disposed) return;
+      if (typeof event.buttons === "number" && !(event.buttons & 1)) { press = null; return; }
+      if (!press.dragging && Math.abs(event.clientX - press.x) <= DRAG_SELECT_PX
+          && Math.abs(event.clientY - press.y) <= DRAG_SELECT_PX) return;
+      press.dragging = true;
       const end = cellAt(event.clientX, event.clientY);
-      if (!end) return;
-      dragSel.active = true;
-      dragSel.end = end;
-      // After xterm's own listeners have forwarded this report to the app.
-      window.setTimeout(applyDragSelection, 0);
+      if (end) press.end = end;
+      event.stopImmediatePropagation();
+      selectRange(press.cell, press.end);
+    };
+    const pressUp = event => {
+      if (!press || event.button !== 0) return;
+      const held = press;
+      press = null;
+      if (held.dragging) {
+        event.stopImmediatePropagation();
+        event.preventDefault?.();
+        const end = cellAt(event.clientX, event.clientY);
+        if (end) held.end = end;
+        selectRange(held.cell, held.end);
+        cancelSelection();
+        if (!copySelection()) showCopyNotice("Nothing to copy in that selection", false, false);
+        return;
+      }
+      if (typeof window.MouseEvent !== "function") return;
+      replaying = true;
+      try {
+        held.target.dispatchEvent(new window.MouseEvent("mousedown", {
+          bubbles: true, cancelable: true, composed: true, view: window, button: 0, buttons: 1,
+          clientX: held.x, clientY: held.y, detail: held.detail,
+        }));
+      } catch (_ignored) {
+      } finally {
+        replaying = false;
+      }
     };
     const finishSelection = event => {
-      if (dragSel?.active) {
-        const end = cellAt(event.clientX, event.clientY);
-        if (end) dragSel.end = end;
-        applyDragSelection();
-      }
-      dragSel = null;
       if (!selectionStart || event.button !== 0) return;
       const selectedByDrag = Math.abs(event.clientX - selectionStart.x) > 3
         || Math.abs(event.clientY - selectionStart.y) > 3;
@@ -612,8 +637,9 @@ window.T1000TerminalCopy = {
 
     host.addEventListener("pointerdown", selectionDown);
     host.addEventListener("mousedown", selectionDown);
-    host.addEventListener("mousedown", dragDown, true);
-    window.addEventListener("mousemove", dragMove, true);
+    host.addEventListener("mousedown", pressDown, true);
+    window.addEventListener("mousemove", pressMove, true);
+    window.addEventListener("mouseup", pressUp, true);
     if (typeof options.uploadImageUrl === "function") {
       host.addEventListener("paste", onPaste, true);
       host.addEventListener("dragover", onDragOver);
@@ -630,8 +656,9 @@ window.T1000TerminalCopy = {
       window.clearTimeout(copyNoticeTimer);
       host.removeEventListener("pointerdown", selectionDown);
       host.removeEventListener("mousedown", selectionDown);
-      host.removeEventListener("mousedown", dragDown, true);
-      window.removeEventListener("mousemove", dragMove, true);
+      host.removeEventListener("mousedown", pressDown, true);
+      window.removeEventListener("mousemove", pressMove, true);
+      window.removeEventListener("mouseup", pressUp, true);
       if (typeof options.uploadImageUrl === "function") {
         host.removeEventListener("paste", onPaste, true);
         host.removeEventListener("dragover", onDragOver);

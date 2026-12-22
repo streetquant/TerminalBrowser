@@ -205,7 +205,12 @@ def main() -> int:
             subprocess.run(["xclip", "-i", "-selection", "clipboard"], input="BEFORE_FLOW", text=True)
             try: flow["wheel_1"] = scrolls()
             except Exception as exc: flow["wheel_1"] = "FAIL " + str(exc)[:80]
+            flood_before = (root / "flood.in").stat().st_size if args.flood and (root / "flood.in").exists() else 0
             drag(False)
+            if args.flood:
+                tail = (root / "flood.in").read_bytes()[flood_before:] if (root / "flood.in").exists() else b""
+                flow["app_button_reports_during_plain_drag"] = len([m for m in re.finditer(rb"\x1b\[<(\d+);\d+;\d+([Mm])", tail)
+                    if m.group(2) == b"m" or (int(m.group(1)) < 64 and (int(m.group(1)) & 3) != 3)])
             flow["plain_selection"] = page.evaluate("document.querySelector('#terminal-xterm').termdeckTerminal.selection()")[:60]
             flow["plain_clipboard"] = clip()[:60]
             flow["plain_notice"] = (page.locator(".terminal-copy-notice:visible").first.inner_text() if page.locator(".terminal-copy-notice:visible").count() else "")

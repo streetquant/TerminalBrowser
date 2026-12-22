@@ -202,6 +202,48 @@
           "threshold": 5.0
         }
       ]
+    },
+    {
+      "bead_id": "t1000-qib",
+      "contract_sha256": "37332ffeea9ab0ff9edcc743eb855e55af30c888cd859031f288adbe05b2fd23",
+      "created_at_utc": "2026-12-22T20:44:51Z",
+      "implementer_id": "PinkShore",
+      "registered_at_utc": "2026-12-22T20:44:51Z",
+      "tier1": {
+        "baseline": 1,
+        "baseline_evidence": "{\"plain_drag_copies\": true, \"click_reaches_app\": true, \"drag_not_reported_to_app\": false, \"no_shift_report_leak\": true, \"shift_drag_copies_once\": true, \"wheel_reaches_app\": true, \"click_after_drag_works\": true} failed 1 of 7; button_reports during plain drag: [[0,1,1,M],[32,2,1,M],[32,3,1,M],[32,4,1,M],...] total 13",
+        "baseline_measured_at_utc": "2026-12-22T20:44:00Z",
+        "bound": 0,
+        "direction": "minimize",
+        "gaming_vectors": [
+          "Real xterm 6 in real browser; mouse reports captured from terminal.onData; real X11 clipboard read by xclip."
+        ],
+        "invariants": [
+          "Existing frontend tests, followup check, 6-path check, e2e, touch scrollback p95<=5ms stay green; assets <=65536 bytes."
+        ],
+        "math_definition": "Count of failed real-Chromium paths out of 7: plain drag copies via TermDeck, drag never reported to the app, click and wheel and next-click still reach the app, no Shift leak, Shift+drag unchanged.",
+        "measurement_cmd": "env -u DISPLAY -u WAYLAND_DISPLAY xvfb-run -a python3 scripts/check_web_mouse_mode_drag_copy.py --contract t1000-qib",
+        "metric_id": "t1000_termdeck_owned_drag_copy_app_leak_failures",
+        "metric_kind": "bounded_gap",
+        "target": 0,
+        "unit": "count"
+      },
+      "tier2_guardrails": [
+        {
+          "baseline": 0,
+          "direction": "minimize",
+          "measurement_cmd": "node --test web/frontend/test/*.test.mjs",
+          "metric_id": "frontend_unit_test_failures",
+          "threshold": 0
+        },
+        {
+          "baseline": 4.4,
+          "direction": "minimize",
+          "measurement_cmd": "python3 scripts/check_web_touch_scrollback.py",
+          "metric_id": "terminal_write_p95_ms",
+          "threshold": 5.0
+        }
+      ]
     }
   ],
   "enforced_since": "2026-12-18T04:04:49Z",
@@ -246,6 +288,17 @@
         "meets_min_2x": true,
         "multiple": "inf",
         "note": "OSC52 handler, Ctrl+Shift+V Clipboard API fallback, honest exec-ok notice",
+        "stretch_10x_met": true,
+        "value": 0.0
+      }
+    ],
+    "t1000-qib": [
+      {
+        "evidence": "failed_paths: 0 total_paths: 7 (plain_drag_copies, click_reaches_app, drag_not_reported_to_app, no_shift_report_leak, shift_drag_copies_once, wheel_reaches_app, click_after_drag_works) on 4 consecutive runs Brave + Chromium run 0; real codex-local 0.172: plain_selection==plain_clipboard; busy TUI app_button_reports_during_plain_drag=0; node 114/114; followup 0/4; 6-path 0/6; e2e exit 0; scroll p95 4.3-4.6ms",
+        "measured_at_utc": "2026-12-22T21:14:06Z",
+        "meets_min_2x": true,
+        "multiple": "inf",
+        "note": "TermDeck owns plain drag for motion-tracking apps; click replays; vt200 untouched",
         "stretch_10x_met": true,
         "value": 0.0
       }
