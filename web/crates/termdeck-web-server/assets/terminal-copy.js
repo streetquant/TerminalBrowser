@@ -295,14 +295,24 @@ window.T1000TerminalCopy = {
       if (!mouseReporting() || event.target?.closest?.(NON_SELECT_TARGET)) return;
       const cell = cellAt(event.clientX, event.clientY);
       if (!cell) return;
+      cancelSelection();
       press = {x: event.clientX, y: event.clientY, target: event.target, cell, end: cell, dragging: false, detail: event.detail || 1};
       event.stopImmediatePropagation();
       event.preventDefault?.();
-      terminalApi.focus?.();
+      terminalApi.focus?.(false);
     };
     const pressMove = event => {
       if (!press || disposed) return;
-      if (typeof event.buttons === "number" && !(event.buttons & 1)) { press = null; return; }
+      if (typeof event.buttons === "number" && !(event.buttons & 1)) {
+        const held = press;
+        press = null;
+        if (held.dragging) {
+          selectRange(held.cell, held.end);
+          cancelSelection();
+          if (!copySelection()) showCopyNotice("Nothing to copy in that selection", false, false);
+        }
+        return;
+      }
       if (!press.dragging && Math.abs(event.clientX - press.x) <= DRAG_SELECT_PX
           && Math.abs(event.clientY - press.y) <= DRAG_SELECT_PX) return;
       press.dragging = true;
@@ -325,6 +335,8 @@ window.T1000TerminalCopy = {
         if (!copySelection()) showCopyNotice("Nothing to copy in that selection", false, false);
         return;
       }
+      terminalApi.terminal?.clearSelection?.();
+      terminalApi.focus?.(true);
       if (typeof window.MouseEvent !== "function") return;
       replaying = true;
       try {
@@ -336,6 +348,10 @@ window.T1000TerminalCopy = {
       } finally {
         replaying = false;
       }
+    };
+    const cancelOnBlur = () => {
+      press = null;
+      cancelSelection();
     };
     const finishSelection = event => {
       if (!selectionStart || event.button !== 0) return;
@@ -648,10 +664,11 @@ window.T1000TerminalCopy = {
     window.addEventListener("pointerup", pointerUp);
     window.addEventListener("mouseup", finishSelection);
     window.addEventListener("pointercancel", cancelSelection);
-    window.addEventListener("blur", cancelSelection);
+    window.addEventListener("blur", cancelOnBlur);
 
     return () => {
       disposed = true;
+      press = null;
       cancelSelection();
       window.clearTimeout(copyNoticeTimer);
       host.removeEventListener("pointerdown", selectionDown);
@@ -667,7 +684,7 @@ window.T1000TerminalCopy = {
       window.removeEventListener("pointerup", pointerUp);
       window.removeEventListener("mouseup", finishSelection);
       window.removeEventListener("pointercancel", cancelSelection);
-      window.removeEventListener("blur", cancelSelection);
+      window.removeEventListener("blur", cancelOnBlur);
       if (hasKeyHandler) {
         terminalApi.terminal.attachCustomKeyEventHandler(() => true);
       }

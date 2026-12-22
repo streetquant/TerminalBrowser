@@ -244,6 +244,43 @@
           "threshold": 5.0
         }
       ]
+    },
+    {
+      "bead_id": "t1000-ljs",
+      "contract_sha256": "9c569fc94730db0397cc126065651448aa7f5bf2f555cd51cf28eb623daee720",
+      "created_at_utc": "2026-12-22T21:57:43Z",
+      "implementer_id": "PinkShore",
+      "registered_at_utc": "2026-12-22T21:57:43Z",
+      "tier1": {
+        "baseline": 2,
+        "baseline_evidence": "failed_paths: 2 / total_paths: 5 on live binary /tmp/nfn-ab/bin-qib (7a55358d) with real codex-local 0.172.0: viewer_preserves_alt_screen_rows=false (main 160x38 rows=31 [119..149] vs peer 160x38 rows=19 [131..149]); viewer_drag_keeps_control_and_geometry=false (peer sent {type:focus} on drag, resized 160x38->111x22, main dropped 31->15 rows [119..133], resets 2->3, main stayed stale state=live).",
+        "baseline_measured_at_utc": "2026-12-22T21:57:27Z",
+        "bound": 0,
+        "direction": "minimize",
+        "gaming_vectors": [
+          "Must use real TermDeck web server, real tmux, real codex-local 0.172.0, and real Chromium/Brave browser contexts with distinct viewports; never stub WebSockets or bypass click control takeover."
+        ],
+        "invariants": [
+          "Existing frontend unit tests, Rust tests, browser E2E, clipboard, mouse-drag, and touch scrollback checks remain unmodified and green.",
+          "Frontend assets remain <= 65536 bytes (MAX_FRONTEND_ASSET_BYTES).",
+          "Live activation preserves all tmux panes, saved sessions, auth, TLS, and nginx routes."
+        ],
+        "math_definition": "Count of failed end-to-end paths out of 5 in scripts/check_web_viewer_drag_control.py against real codex-local 0.172.0: (1) viewer preserves all alt-screen rows from controller, (2) viewer plain upward drag copies selected text, (3) viewer drag keeps control/geometry/rows/resets unchanged with 0 focus/resize frames, (4) viewer plain click claims control and demotes old controller promptly, (5) controller plain upward drag copies without row loss, resets, or SGR drag leaks.",
+        "measurement_cmd": "env -u DISPLAY -u WAYLAND_DISPLAY -u TMUX -u TMUX_PANE -u TERMDECK_STATE_ROOT -u TERMDECK_TMUX_RUNTIME -u TERMDECK_TMUX_IDENTITY xvfb-run -a -s '-screen 0 1440x900x24' python3 scripts/check_web_viewer_drag_control.py --server-binary /tmp/t1000-e2e-bin/termdeck-web-server --codex-binary /warp/projects/softwares/codex-local/native/bin/codex --output /tmp/ljs-verify",
+        "metric_id": "t1000_viewer_drag_control_and_alt_truncation_failures",
+        "metric_kind": "bounded_gap",
+        "target": 0,
+        "unit": "count"
+      },
+      "tier2_guardrails": [
+        {
+          "baseline": 4.6,
+          "direction": "minimize",
+          "measurement_cmd": "python3 scripts/check_web_touch_scrollback.py",
+          "metric_id": "terminal_write_p95_ms",
+          "threshold": 5.0
+        }
+      ]
     }
   ],
   "enforced_since": "2026-12-18T04:04:49Z",
@@ -277,6 +314,17 @@
         "meets_min_2x": true,
         "multiple": "inf",
         "note": "Chromium rendered workspace actions now have all seven entries absent. Confirm shortcut and dialogs separately.",
+        "stretch_10x_met": true,
+        "value": 0.0
+      }
+    ],
+    "t1000-ljs": [
+      {
+        "evidence": "failed_paths: 0 / total_paths: 5 on built binary df032470 across Brave x2, Chromium, and --flood with real codex-local 0.172.0 (viewer preserves 31/31 alt rows [119..149], viewer upward drag copies with 0 focus/resize frames and 0 resets, click claims control and demotes main to viewer immediately, controller upward drag copies with 0 row loss and 0 SGR leaks); node 118/118; mouse_mode_drag_copy 7/7 Brave+Chromium; clipboard_followup 4/4; clipboard_and_image_paste 6/6; terminal_copy ok; touch_scrollback failed=0 p95=4.60ms; browser_e2e ok; cargo test 107/108 (sama missing /usr/bin/tmux only).",
+        "measured_at_utc": "2026-12-22T22:03:01Z",
+        "meets_min_2x": true,
+        "multiple": "inf",
+        "note": "Fixed fitViewport alt-screen row truncation, drag-aware pointer focus in terminal-session.js, focus(false)+hygiene in terminal-copy.js, and stale control_view refresh on LayoutChanged/Resize in terminal_stream.rs",
         "stretch_10x_met": true,
         "value": 0.0
       }

@@ -592,7 +592,23 @@ async fn run_terminal_socket_inner(
                             ClientEvent::Resize { cols, rows } => {
                                 viewport_geometry = TerminalGeometry::new(cols, rows)?;
                                 if control_view.mine {
-                                    writer_active = true;
+                                    control_view = terminal
+                                        .status(pane.pane_id.as_str(), actor.as_str(), unix_ms())
+                                        .await?;
+                                    writer_active = control_view.mine;
+                                    if !control_view.mine {
+                                        control.set_writer_mode(false, viewport_geometry).await?;
+                                        send_sink_json(
+                                            &mut sender,
+                                            &ControlEvent {
+                                                r#type: "control",
+                                                control: &control_view,
+                                                focused: false,
+                                            },
+                                        )
+                                        .await?;
+                                        continue;
+                                    }
                                     control.set_writer_mode(true, viewport_geometry).await?;
                                     let observed = control.current_geometry().await?;
                                     if observed != geometry {
@@ -662,6 +678,13 @@ async fn run_terminal_socket_inner(
                     }
                     ControlNotification::ReplayBarrier(_) => {}
                     ControlNotification::LayoutChanged => {
+                        let was_mine = control_view.mine;
+                        if was_mine {
+                            control_view = terminal
+                                .status(pane.pane_id.as_str(), actor.as_str(), unix_ms())
+                                .await?;
+                            writer_active = control_view.mine;
+                        }
                         let observed = control.current_geometry().await?;
                         if observed != geometry {
                             geometry = send_sink_resync(
@@ -670,6 +693,19 @@ async fn run_terminal_socket_inner(
                                 &control_view,
                                 viewport_geometry,
                                 journal.as_ref(),
+                                &auth,
+                                &context,
+                            )
+                            .await?;
+                        } else if was_mine && !control_view.mine {
+                            control.set_writer_mode(false, viewport_geometry).await?;
+                            send_sink_json_authed(
+                                &mut sender,
+                                &ControlEvent {
+                                    r#type: "control",
+                                    control: &control_view,
+                                    focused: false,
+                                },
                                 &auth,
                                 &context,
                             )

@@ -337,6 +337,9 @@ window.T1000TerminalSession = (() => {
 
     function fitViewport() {
       if (!active) return canonicalGeometry || terminalApi.dimensions();
+      if (canonicalGeometry && !mine) {
+        return terminalApi.fitGrid(canonicalGeometry.cols, canonicalGeometry.rows);
+      }
       const dimensions = boundedGeometry(terminalApi.fit());
       if (ready && mine && socketOpen()) {
         pendingResize = !lastViewportGeometry
@@ -346,9 +349,6 @@ window.T1000TerminalSession = (() => {
         // Fit locally immediately; publish the settled grid once and retain
         // only the newest geometry while the previous request is in flight.
         scheduleViewportResize();
-      }
-      if (canonicalGeometry && !mine) {
-        return terminalApi.fitGrid(canonicalGeometry.cols, canonicalGeometry.rows);
       }
       return dimensions;
     }
@@ -934,9 +934,38 @@ window.T1000TerminalSession = (() => {
         else enqueueWheel(bytes);
       } else enqueue(bytes);
     });
-    host.addEventListener("pointerdown", () => {
-      if (active && !disposed) terminalApi.focus();
-    });
+    const NON_CONTROL_TARGET = "button, input, select, a, .scrollbar, .terminal-copy-notice, .terminal-copy-manual, .terminal-scroll-live";
+    const DRAG_FOCUS_PX = 4;
+    let pointerFocus = null;
+    const cancelPointerFocus = () => { pointerFocus = null; };
+    const onHostPointerDown = (event) => {
+      cancelPointerFocus();
+      if (!active || disposed || event.pointerType === "touch" || event.target?.closest?.(NON_CONTROL_TARGET)) return;
+      if (event.button === 0) {
+        terminalApi.focus(false);
+        pointerFocus = { id: event.pointerId, x: event.clientX, y: event.clientY, dragged: false };
+        return;
+      }
+      terminalApi.focus(true);
+    };
+    const onWindowPointerMove = (event) => {
+      if (!pointerFocus || event.pointerId !== pointerFocus.id) return;
+      if (Math.abs(event.clientX - pointerFocus.x) > DRAG_FOCUS_PX
+          || Math.abs(event.clientY - pointerFocus.y) > DRAG_FOCUS_PX) {
+        pointerFocus.dragged = true;
+      }
+    };
+    const onWindowPointerUp = (event) => {
+      if (!pointerFocus || event.pointerId !== pointerFocus.id) return;
+      const claim = !pointerFocus.dragged;
+      pointerFocus = null;
+      if (claim && active && !disposed) terminalApi.focus(true);
+    };
+    host.addEventListener("pointerdown", onHostPointerDown);
+    window.addEventListener("pointermove", onWindowPointerMove, true);
+    window.addEventListener("pointerup", onWindowPointerUp, true);
+    window.addEventListener("pointercancel", cancelPointerFocus);
+    window.addEventListener("blur", cancelPointerFocus);
     const observer = new ResizeObserver(() => {
       if (resizeFrame) return;
       resizeFrame = window.requestAnimationFrame(() => {
@@ -1004,6 +1033,7 @@ window.T1000TerminalSession = (() => {
       showRecording,
       deactivate() {
         flushInputBatch(true);
+        cancelPointerFocus();
         lastActiveSize = { w: host.clientWidth, h: host.clientHeight };
         active = false;
         window.clearTimeout(viewportResizeTimer);
@@ -1062,6 +1092,12 @@ window.T1000TerminalSession = (() => {
         window.clearInterval(heartbeatTimer);
         disposeCopy();
         scroll.dispose();
+        cancelPointerFocus();
+        host.removeEventListener?.("pointerdown", onHostPointerDown);
+        window.removeEventListener?.("pointermove", onWindowPointerMove, true);
+        window.removeEventListener?.("pointerup", onWindowPointerUp, true);
+        window.removeEventListener?.("pointercancel", cancelPointerFocus);
+        window.removeEventListener?.("blur", cancelPointerFocus);
         window.removeEventListener("online", reconnectNow);
         window.removeEventListener("offline", pauseOffline);
         window.removeEventListener("pageshow", probeAfterResume);
