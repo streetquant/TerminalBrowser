@@ -543,6 +543,20 @@
       "schema": "hill-climb.receipt.v1",
       "stretch_10x_met": true,
       "verifier_id": "ClipboardVerificationAuditor"
+    },
+    {
+      "achieved": 0.0,
+      "baseline": 4,
+      "bead_id": "t1000-f64",
+      "contract_sha256": "fc963b49337543c52d46d63cdbd452698f5aef2c8d53ea535ef1421930f2f5aa",
+      "evidence": "Independent verification by ClipboardVerificationAuditor on commit 25d90a0064e78a8c8a762b7cfa203c78b1a44b60 and live activation tx-20261222T223734Z-16705caeb8: scripts/check_web_scroll_selection_persist.py failed_paths=0/5 (path1_2 clip_min_row=122 clip_max_row=215 clip_row_count=94 clip_len=6055, path3 clip_min_row=97 clip_max_row=148 clip_row_count=52, post_select_hover_and_wheel_preserve_selection=true, bash_normal_scroll_selection_unchanged=true); node --test web/frontend/test/*.test.mjs 124/124 pass; check_web_touch_scrollback.py failed_scroll_paths=0 writes.p95_ms=4.200000286102295 <= 5.0; live binary /proc/3885231/exe sha256=545c62397b878be80d680c177b4b2fe37853bec91db3cfe74139c3f90dc36f24.",
+      "iterations_count": 1,
+      "measured_at_utc": "2026-12-22T22:40:16Z",
+      "metric_id": "t1000_scroll_selection_vanish_and_multiscreen_loss_failures",
+      "multiple": "inf",
+      "schema": "hill-climb.receipt.v1",
+      "stretch_10x_met": true,
+      "verifier_id": "ClipboardVerificationAuditor"
     }
   ],
   "schema": "hill-climb.ledger.v1"
