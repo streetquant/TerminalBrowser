@@ -67,7 +67,10 @@
       if (disposed || !mouseGesture || !isController() || !hasMouseWheel() || mouseGesture.mode !== mouseMode()) {
         mouseTicks = 0; mouseGesture = null; return;
       }
-      const count = Math.min(MAX_WHEEL_BATCH, Math.abs(mouseTicks)), direction = Math.sign(mouseTicks);
+      const maxBatch = host.dataset?.termdeckDragging === "true"
+        ? Math.max(1, Math.min(3, Math.floor((terminal.rows || 24) / 8)))
+        : MAX_WHEEL_BATCH;
+      const count = Math.min(maxBatch, Math.abs(mouseTicks)), direction = Math.sign(mouseTicks);
       mouseTicks -= direction * count;
       const dispatch = () => {
         for (let i = 0; i < count && isController() && mouseGesture?.mode === mouseMode(); i++) {

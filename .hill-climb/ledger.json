@@ -281,6 +281,50 @@
           "threshold": 5.0
         }
       ]
+    },
+    {
+      "bead_id": "t1000-f64",
+      "contract_sha256": "fc963b49337543c52d46d63cdbd452698f5aef2c8d53ea535ef1421930f2f5aa",
+      "created_at_utc": "2026-12-22T22:17:32Z",
+      "implementer_id": "PinkShore",
+      "registered_at_utc": "2026-12-22T22:17:32Z",
+      "tier1": {
+        "baseline": 4,
+        "baseline_evidence": "failed_paths: 4 / total_paths: 5 on live binary df032470 with real codex-local 0.172.0: drag_plus_wheel_up_keeps_selection_visible=false (before_wheel hasSel=true selLen=1767 -> after_wheel_held hasSel=false selLen=0, minRow 186->119); drag_plus_wheel_up_copies_full_multiscreen_range=false (anchor row 215 scrolled off and lost); drag_above_top_edge_autoscrolls_and_copies=false (minRow stayed 119, zero auto-scroll); post_select_hover_and_wheel_preserve_selection=false (init hasSel=true -> after_hover hasSel=false -> after_wheel hasSel=false -> csc_rows=[]); bash_normal_scroll_selection_unchanged=true.",
+        "baseline_measured_at_utc": "2026-12-22T22:15:59Z",
+        "bound": 0,
+        "direction": "minimize",
+        "gaming_vectors": [
+          "Must run against real TermDeck web server, real tmux, real codex-local 0.172.0, real Chromium/Brave, and real X11 clipboard via xclip; never stub xterm selection, wheel events, or clipboard APIs."
+        ],
+        "invariants": [
+          "Existing frontend unit tests, Rust tests, browser E2E, clipboard, mouse-drag, viewer-drag, and touch scrollback checks remain unmodified and green.",
+          "Frontend assets remain <= 65536 bytes (MAX_FRONTEND_ASSET_BYTES).",
+          "Live activation preserves all tmux panes, saved sessions, auth, TLS, and nginx routes."
+        ],
+        "math_definition": "Count of failed real-browser end-to-end paths out of 5 in scripts/check_web_scroll_selection_persist.py against real codex-local 0.172.0 and Bash: (1) drag + wheel UP keeps selection visible while mouse is held, (2) releasing after drag + wheel UP copies full stitched multi-screen range including scrolled-off bottom anchor rows, (3) dragging above top edge auto-scrolls UP and copies full stitched range, (4) post-selection hover and wheel preserve selection and Ctrl+Shift+C copies it while plain click dismisses it, (5) normal-buffer Bash drag + wheel selection remains intact.",
+        "measurement_cmd": "env -u DISPLAY -u WAYLAND_DISPLAY -u TMUX -u TMUX_PANE -u TERMDECK_STATE_ROOT -u TERMDECK_TMUX_RUNTIME -u TERMDECK_TMUX_IDENTITY xvfb-run -a -s '-screen 0 1440x900x24' python3 scripts/check_web_scroll_selection_persist.py --server-binary /tmp/t1000-e2e-bin/termdeck-web-server --codex-binary /warp/projects/softwares/codex-local/native/bin/codex --output /tmp/f64-verify",
+        "metric_id": "t1000_scroll_selection_vanish_and_multiscreen_loss_failures",
+        "metric_kind": "bounded_gap",
+        "target": 0,
+        "unit": "count"
+      },
+      "tier2_guardrails": [
+        {
+          "baseline": 4.8,
+          "direction": "minimize",
+          "measurement_cmd": "python3 scripts/check_web_touch_scrollback.py",
+          "metric_id": "terminal_write_p95_ms",
+          "threshold": 5.0
+        },
+        {
+          "baseline": 0,
+          "direction": "minimize",
+          "measurement_cmd": "node --test web/frontend/test/*.test.mjs",
+          "metric_id": "frontend_unit_test_failures",
+          "threshold": 0
+        }
+      ]
     }
   ],
   "enforced_since": "2026-12-18T04:04:49Z",
@@ -303,6 +347,17 @@
         "meets_min_2x": true,
         "multiple": "inf",
         "note": "range-select mirror of plain drag in mouse-reporting mode",
+        "stretch_10x_met": true,
+        "value": 0.0
+      }
+    ],
+    "t1000-f64": [
+      {
+        "evidence": "failed_paths: 0 / total_paths: 5 on built binary 545c6239 across Brave x2 and Chromium with real codex-local 0.172.0 (94 stitched rows 122..215 across wheel drag, 52 rows 97..148 across top-edge auto-scroll, post-select hover+wheel preserve+Ctrl+Shift+C+click-dismiss, Bash normal buffer ok); node 124/124; viewer_drag_control 0/5; mouse_mode_drag_copy 0/7 Brave+Chromium; clipboard_followup 0/4; clipboard_and_image_paste 0/6; terminal_copy ok; browser_e2e ok; touch_scrollback failed=0 p95=4.70ms <= 5.0ms; assets 46386B/16452B <= 65536B.",
+        "measured_at_utc": "2026-12-22T22:37:06Z",
+        "meets_min_2x": true,
+        "multiple": "inf",
+        "note": "Preserve selection across wheel/hover in mouse-reporting apps via capture-phase wheel hook + microtask restore, virtual-document scroll-shift stitching, center-cy edge auto-scroll, syncExecCopy stopImmediatePropagation, and drag-aware wheel batch cap",
         "stretch_10x_met": true,
         "value": 0.0
       }
@@ -442,6 +497,48 @@
       "iterations_count": 1,
       "measured_at_utc": "2026-12-21T16:49:42Z",
       "metric_id": "t1000_clipboard_copy_and_image_paste_failures",
+      "multiple": "inf",
+      "schema": "hill-climb.receipt.v1",
+      "stretch_10x_met": true,
+      "verifier_id": "ClipboardVerificationAuditor"
+    },
+    {
+      "achieved": 0.0,
+      "baseline": 3,
+      "bead_id": "t1000-nfn",
+      "contract_sha256": "6e7b8358d7abd3a25c66ce87496cfc395b1d25ea39bf430cd7e40dfcf0a27fc3",
+      "evidence": "Independent verification by ClipboardVerificationAuditor: scripts/check_web_clipboard_followup.py failed_paths=0/4 (ctrl_shift_v_image=true, ctrl_v_image=true, osc52_copy=true, exec_ok_not_denied=true); node --test web/frontend/test/*.test.mjs 118/118 pass; check_web_touch_scrollback.py p95_ms=4.800000190734863 <= 5.0; live binary sha256 df032470b9ce002daa9e4aad0a2bd9348d1b025b7f25e3fda76e790d2e4b8dc5.",
+      "iterations_count": 1,
+      "measured_at_utc": "2026-12-22T22:13:43Z",
+      "metric_id": "t1000_clipboard_followup_ctrlshiftv_osc52_denied_failures",
+      "multiple": "inf",
+      "schema": "hill-climb.receipt.v1",
+      "stretch_10x_met": true,
+      "verifier_id": "ClipboardVerificationAuditor"
+    },
+    {
+      "achieved": 0.0,
+      "baseline": 1,
+      "bead_id": "t1000-qib",
+      "contract_sha256": "37332ffeea9ab0ff9edcc743eb855e55af30c888cd859031f288adbe05b2fd23",
+      "evidence": "Independent verification by ClipboardVerificationAuditor: scripts/check_web_mouse_mode_drag_copy.py failed_paths=0/7; node --test web/frontend/test/*.test.mjs 118/118 pass; check_web_touch_scrollback.py p95_ms=4.800000190734863 <= 5.0; live binary sha256 df032470b9ce002daa9e4aad0a2bd9348d1b025b7f25e3fda76e790d2e4b8dc5.",
+      "iterations_count": 1,
+      "measured_at_utc": "2026-12-22T22:13:43Z",
+      "metric_id": "t1000_termdeck_owned_drag_copy_app_leak_failures",
+      "multiple": "inf",
+      "schema": "hill-climb.receipt.v1",
+      "stretch_10x_met": true,
+      "verifier_id": "ClipboardVerificationAuditor"
+    },
+    {
+      "achieved": 0.0,
+      "baseline": 2,
+      "bead_id": "t1000-ljs",
+      "contract_sha256": "9c569fc94730db0397cc126065651448aa7f5bf2f555cd51cf28eb623daee720",
+      "evidence": "Independent verification by ClipboardVerificationAuditor: scripts/check_web_viewer_drag_control.py failed_paths=0/5 on real codex-local 0.172.0; node --test web/frontend/test/*.test.mjs 118/118 pass; check_web_touch_scrollback.py failed_scroll_paths=0 p95_ms=4.800000190734863 <= 5.0; live activation tx-20261222T220315Z-58e3e32fe8 binary sha256 df032470b9ce002daa9e4aad0a2bd9348d1b025b7f25e3fda76e790d2e4b8dc5.",
+      "iterations_count": 1,
+      "measured_at_utc": "2026-12-22T22:13:43Z",
+      "metric_id": "t1000_viewer_drag_control_and_alt_truncation_failures",
       "multiple": "inf",
       "schema": "hill-climb.receipt.v1",
       "stretch_10x_met": true,

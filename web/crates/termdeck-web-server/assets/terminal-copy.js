@@ -109,6 +109,7 @@ window.T1000TerminalCopy = {
         if (!event.clipboardData) return;
         event.clipboardData.setData("text/plain", text);
         event.preventDefault();
+        event.stopImmediatePropagation?.();
         wrote = true;
       };
       document.addEventListener("copy", onCopy, true);
@@ -255,6 +256,7 @@ window.T1000TerminalCopy = {
     };
     const selectionDown = event => {
       cancelSelection();
+      clearPinned();
       if (event.button === 0 && !event.target?.closest?.(NON_SELECT_TARGET)) {
         selectionStart = {x: event.clientX, y: event.clientY};
       }
@@ -264,23 +266,51 @@ window.T1000TerminalCopy = {
     // mode TermDeck owns a plain left drag: the press is held back from the app,
     // a drag becomes an xterm range selection copied on release and is never
     // reported, and a plain click replays press then release so TUI clicks work.
+    // While dragging or after release, wheel and hover SGR reports trigger
+    // xterm's onUserInput -> clearSelection(). We track shifted lines in a
+    // bounded virtual document so multi-screen scroll-selections stitch cleanly
+    // and highlights survive wheeling and hover without flicker.
     const DRAG_SELECT_PX = 4;
+    const MAX_VDOC_LINES = 4000;
+    const SCROLL_EXPECT_MS = 900;
+    const EDGE_SCROLL_MS = 90;
+    const MODIFIER_KEYS = new Set(["Shift", "Control", "Alt", "Meta", "CapsLock", "NumLock", "ScrollLock"]);
     let press = null;
+    let pinnedSel = null;
+    let edgeTimer = 0;
     let replaying = false;
+    const subscriptions = [];
     // Only apps that track motion (1002/1003) run their own drag selection. Click-only
     // reporting (1000, plain tmux mouse) keeps forwarding press and release unchanged.
     const mouseReporting = () => {
       const mode = terminalApi.terminal?.modes?.mouseTrackingMode;
       return mode === "drag" || mode === "any";
     };
+    const isController = () => typeof options.isController !== "function" || options.isController() === true;
+    const setDraggingAttr = active => {
+      if (!host.dataset) return;
+      if (active) host.dataset.termdeckDragging = "true";
+      else delete host.dataset.termdeckDragging;
+    };
+    const stopEdgeScroll = () => {
+      if (edgeTimer) {
+        window.clearInterval?.(edgeTimer);
+        edgeTimer = 0;
+      }
+    };
+    const clearPinned = () => { pinnedSel = null; };
+    const screenRect = () => {
+      const screen = terminalApi.terminal?.element?.querySelector?.(".xterm-screen");
+      const rect = screen?.getBoundingClientRect?.();
+      return rect && rect.width > 0 && rect.height > 0 ? {screen, rect} : null;
+    };
     const cellAt = (x, y) => {
       const terminal = terminalApi.terminal;
-      const screen = terminal?.element?.querySelector?.(".xterm-screen");
-      const rect = screen?.getBoundingClientRect?.();
-      if (!rect || !(rect.width > 0) || !(rect.height > 0) || !(terminal.cols > 0) || !(terminal.rows > 0)) return null;
-      const col = Math.max(0, Math.min(terminal.cols - 1, Math.floor((x - rect.left) / (rect.width / terminal.cols))));
-      const line = Math.max(0, Math.min(terminal.rows - 1, Math.floor((y - rect.top) / (rect.height / terminal.rows))));
-      return {col, row: line + (terminal.buffer?.active?.viewportY || 0)};
+      const sr = screenRect();
+      if (!sr || !(terminal.cols > 0) || !(terminal.rows > 0)) return null;
+      const col = Math.max(0, Math.min(terminal.cols - 1, Math.floor((x - sr.rect.left) / (sr.rect.width / terminal.cols))));
+      const line = Math.max(0, Math.min(terminal.rows - 1, Math.floor((y - sr.rect.top) / (sr.rect.height / terminal.rows))));
+      return {col, row: line + (terminal.buffer?.active?.viewportY || 0), line};
     };
     const selectRange = (start, end) => {
       const terminal = terminalApi.terminal;
@@ -289,14 +319,296 @@ window.T1000TerminalCopy = {
       if (to.row < from.row || (to.row === from.row && to.col < from.col)) [from, to] = [to, from];
       terminal.select(from.col, from.row, (to.row - from.row) * terminal.cols + (to.col - from.col) + 1);
     };
+    const snapshotScreen = () => {
+      const terminal = terminalApi.terminal;
+      const buf = terminal?.buffer?.active;
+      if (!buf || typeof buf.getLine !== "function" || !(terminal.rows > 0)) return null;
+      const base = buf.viewportY || 0;
+      const rows = new Array(terminal.rows);
+      for (let y = 0; y < terminal.rows; y += 1) {
+        rows[y] = buf.getLine(base + y)?.translateToString(true) || "";
+      }
+      return rows;
+    };
+    const detectSlice = (rows, col, cols) => {
+      const minHits = Math.max(4, Math.floor(rows.length * 0.4));
+      const counts = new Map();
+      for (let y = 0; y < rows.length; y += 1) {
+        const line = rows[y];
+        for (let c = 1; c < line.length && c < cols - 1; c += 1) {
+          if (line.charCodeAt(c) === 0x2502) counts.set(c, (counts.get(c) || 0) + 1);
+        }
+      }
+      let left = 0;
+      let right = cols;
+      for (const [sep, hits] of counts) {
+        if (hits < minHits) continue;
+        if (sep < col && sep + 1 > left) left = sep + 1;
+        else if (sep > col && sep < right) right = sep;
+      }
+      return {left, right};
+    };
+    const sliceLine = (line, slice) => {
+      if (!line) return "";
+      if (slice.left === 0 && slice.right >= line.length) return line;
+      return line.slice(slice.left, slice.right).trimEnd();
+    };
+    const detectScrollShift = (prevRows, nextRows, slice, expectDir) => {
+      const nRows = Math.min(prevRows.length, nextRows.length);
+      if (nRows < 4) return null;
+      const p = new Array(nRows);
+      const n = new Array(nRows);
+      let anyDiff = false;
+      for (let y = 0; y < nRows; y += 1) {
+        p[y] = sliceLine(prevRows[y], slice);
+        n[y] = sliceLine(nextRows[y], slice);
+        if (p[y] !== n[y]) anyDiff = true;
+      }
+      if (!anyDiff) return null;
+      const maxK = Math.max(1, nRows - 3);
+      const candidates = [];
+      if (expectDir <= 0) {
+        for (let k = 1; k <= maxK; k += 1) candidates.push(k);
+      }
+      if (expectDir >= 0) {
+        for (let k = 1; k <= maxK; k += 1) candidates.push(-k);
+      }
+      let best = null;
+      for (let ci = 0; ci < candidates.length; ci += 1) {
+        const k = candidates[ci];
+        let runStart = -1;
+        for (let y = 0; y <= nRows; y += 1) {
+          const src = y - k;
+          const ok = y < nRows && src >= 0 && src < nRows && n[y] === p[src];
+          if (ok) {
+            if (runStart < 0) runStart = y;
+          } else if (runStart >= 0) {
+            let s = runStart;
+            let e = y - 1;
+            while (s <= e && n[s] === p[s] && n[s].trim() !== "") s += 1;
+            while (e >= s && n[e] === p[e] && n[e].trim() !== "") e -= 1;
+            const runLen = e - s + 1;
+            if (runLen >= 2) {
+              let nonEmpty = 0;
+              const distinct = new Set();
+              for (let r = s; r <= e; r += 1) {
+                const t = n[r].trim();
+                if (t) { nonEmpty += 1; distinct.add(t); }
+              }
+              if (nonEmpty >= 2 && (runLen >= 3 || distinct.size >= 2)) {
+                const score = distinct.size * 8 + nonEmpty * 4 + runLen - Math.abs(k) * 0.05;
+                if (!best || score > best.score) {
+                  const bandTop = k > 0 ? s - k : s;
+                  const bandBot = k > 0 ? e : e - k;
+                  if (bandTop >= 0 && bandBot < nRows && bandBot >= bandTop) {
+                    best = {k, bandTop, bandBot, score};
+                  }
+                }
+              }
+            }
+            runStart = -1;
+          }
+        }
+      }
+      return best;
+    };
+    const createVdoc = (col, screen) => {
+      const terminal = terminalApi.terminal;
+      if (!screen || !(terminal?.cols > 0)) return null;
+      const slice = detectSlice(screen, col, terminal.cols);
+      const lines = new Map();
+      for (let y = 0; y < screen.length; y += 1) lines.set(y, sliceLine(screen[y], slice));
+      return {
+        lines,
+        topVrow: 0,
+        bandTop: 0,
+        bandBot: screen.length - 1,
+        slice,
+        prevScreen: screen,
+        scrolled: false,
+      };
+    };
+    const applyVdocShift = (vdoc, nextScreen, shift, anchorVrow, headVrow) => {
+      const {k, bandTop, bandBot} = shift;
+      for (let y = bandTop; y <= bandBot; y += 1) {
+        const key = vdoc.topVrow + y;
+        if (!vdoc.lines.has(key)) vdoc.lines.set(key, sliceLine(vdoc.prevScreen[y], vdoc.slice));
+      }
+      vdoc.topVrow -= k;
+      vdoc.bandTop = bandTop;
+      vdoc.bandBot = bandBot;
+      for (let y = bandTop; y <= bandBot; y += 1) {
+        vdoc.lines.set(vdoc.topVrow + y, sliceLine(nextScreen[y], vdoc.slice));
+      }
+      vdoc.scrolled = true;
+      vdoc.prevScreen = nextScreen;
+      if (vdoc.lines.size > MAX_VDOC_LINES) {
+        const lo = Math.min(anchorVrow, headVrow) - 100;
+        const hi = Math.max(anchorVrow, headVrow) + 100;
+        const excess = vdoc.lines.size - MAX_VDOC_LINES;
+        const keys = Array.from(vdoc.lines.keys()).sort((a, b) => {
+          const da = a < lo ? lo - a : a > hi ? a - hi : 0;
+          const db = b < lo ? lo - b : b > hi ? b - hi : 0;
+          return db - da;
+        });
+        for (let i = 0; i < excess && i < keys.length; i += 1) {
+          if (keys[i] < lo || keys[i] > hi) vdoc.lines.delete(keys[i]);
+        }
+      }
+    };
+    const normalizeVdocPoints = (a, b) => (
+      b.vrow < a.vrow || (b.vrow === a.vrow && b.col < a.col) ? [b, a] : [a, b]
+    );
+    const extractVdocText = (vdoc, anchor, head) => {
+      const [from, to] = normalizeVdocPoints(anchor, head);
+      const out = [];
+      for (let v = from.vrow; v <= to.vrow; v += 1) {
+        const raw = vdoc.lines.get(v) || "";
+        const c0 = v === from.vrow ? Math.max(0, from.col - vdoc.slice.left) : 0;
+        const c1 = v === to.vrow ? Math.max(0, to.col - vdoc.slice.left + 1) : raw.length;
+        out.push(raw.slice(c0, c1).trimEnd());
+      }
+      return out.join("\n");
+    };
+    const renderVdocHighlight = (vdoc, anchor, head) => {
+      const terminal = terminalApi.terminal;
+      if (disposed || !vdoc || !anchor || !head || !terminal) return;
+      const [from, to] = normalizeVdocPoints(anchor, head);
+      const visTop = vdoc.scrolled ? vdoc.bandTop : 0;
+      const visBot = vdoc.scrolled ? vdoc.bandBot : terminal.rows - 1;
+      const startY = from.vrow - vdoc.topVrow;
+      const endY = to.vrow - vdoc.topVrow;
+      if (endY < visTop || startY > visBot) {
+        terminal.clearSelection?.();
+        return;
+      }
+      const viewportY = terminal.buffer?.active?.viewportY || 0;
+      const cStartY = Math.max(visTop, startY);
+      const cStartCol = startY < visTop ? vdoc.slice.left : Math.max(vdoc.slice.left, Math.min(vdoc.slice.right - 1, from.col));
+      const cEndY = Math.min(visBot, endY);
+      const cEndCol = endY > visBot ? Math.max(vdoc.slice.left, vdoc.slice.right - 1) : Math.max(vdoc.slice.left, Math.min(vdoc.slice.right - 1, to.col));
+      selectRange({col: cStartCol, row: cStartY + viewportY}, {col: cEndCol, row: cEndY + viewportY});
+    };
+    const ensureDragStarted = () => {
+      if (!press || press.dragging) return;
+      press.dragging = true;
+      setDraggingAttr(true);
+      const screen = snapshotScreen();
+      if (screen) {
+        press.vdoc = createVdoc(press.cell.col, screen);
+        press.anchor = {vrow: press.cell.line, col: press.cell.col};
+        press.head = {vrow: press.end.line, col: press.end.col};
+      }
+    };
+    const renderPressHighlight = () => {
+      if (!press || !press.dragging) return;
+      if (press.vdoc && press.anchor && press.head) {
+        renderVdocHighlight(press.vdoc, press.anchor, press.head);
+      } else {
+        selectRange(press.cell, press.end);
+      }
+    };
+    const updatePressHeadFromCell = cell => {
+      if (!press || !cell) return;
+      press.end = cell;
+      if (!press.vdoc) return;
+      let line = cell.line;
+      let col = cell.col;
+      if (press.vdoc.scrolled) {
+        if (press.edgeDir < 0) {
+          line = press.vdoc.bandTop;
+          col = press.vdoc.slice.left;
+        } else if (press.edgeDir > 0) {
+          line = press.vdoc.bandBot;
+          col = Math.max(press.vdoc.slice.left, press.vdoc.slice.right - 1);
+        } else {
+          line = Math.max(press.vdoc.bandTop, Math.min(press.vdoc.bandBot, line));
+        }
+      }
+      press.head = {vrow: press.vdoc.topVrow + line, col};
+    };
+    const tickEdgeScroll = () => {
+      if (disposed || !press || !press.dragging || !press.edgeDir || !mouseReporting() || !isController()) {
+        stopEdgeScroll();
+        return;
+      }
+      const sr = screenRect();
+      if (!sr || typeof window.WheelEvent !== "function") {
+        stopEdgeScroll();
+        return;
+      }
+      const cx = Math.max(sr.rect.left + 8, Math.min(sr.rect.right - 8, press.lastX));
+      const cy = sr.rect.top + sr.rect.height * 0.5;
+      press.expectDir = press.edgeDir;
+      press.expectUntil = Date.now() + SCROLL_EXPECT_MS;
+      try {
+        sr.screen.dispatchEvent(new window.WheelEvent("wheel", {
+          bubbles: true, cancelable: true, deltaMode: 1, deltaY: press.edgeDir * 2, clientX: cx, clientY: cy,
+        }));
+      } catch (_ignored) {}
+    };
+    const updateEdgeScroll = (clientX, clientY) => {
+      if (!press || !press.dragging) { stopEdgeScroll(); return; }
+      press.lastX = clientX;
+      press.lastY = clientY;
+      const sr = screenRect();
+      let dir = 0;
+      if (sr && mouseReporting() && isController()) {
+        if (clientY <= sr.rect.top + 2 && clientY < press.y - DRAG_SELECT_PX) dir = -1;
+        else if (clientY >= sr.rect.bottom - 2 && clientY > press.y + DRAG_SELECT_PX) dir = 1;
+      }
+      press.edgeDir = dir;
+      if (dir !== 0) {
+        if (!edgeTimer && typeof window.setInterval === "function") {
+          edgeTimer = window.setInterval(tickEdgeScroll, EDGE_SCROLL_MS);
+        }
+      } else {
+        stopEdgeScroll();
+      }
+    };
+    const finalizeDrag = held => {
+      stopEdgeScroll();
+      setDraggingAttr(false);
+      if (held.vdoc && held.anchor && held.head) {
+        renderVdocHighlight(held.vdoc, held.anchor, held.head);
+      } else {
+        selectRange(held.cell, held.end);
+      }
+      cancelSelection();
+      const stitched = held.vdoc?.scrolled ? extractVdocText(held.vdoc, held.anchor, held.head) : "";
+      const copied = stitched ? copySelection(stitched) : copySelection();
+      if (!copied) {
+        clearPinned();
+        showCopyNotice("Nothing to copy in that selection", false, false);
+        return;
+      }
+      const text = stitched || terminalApi.selection() || lastCopyText;
+      pinnedSel = {
+        vdoc: held.vdoc,
+        anchor: held.anchor,
+        head: held.head,
+        start: held.cell,
+        end: held.end,
+        text,
+        expectDir: 0,
+        expectUntil: 0,
+      };
+    };
     const pressDown = event => {
+      stopEdgeScroll();
+      setDraggingAttr(false);
       press = null;
       if (replaying || disposed || event.button !== 0 || event.shiftKey || event.altKey || event.ctrlKey || event.metaKey) return;
       if (!mouseReporting() || event.target?.closest?.(NON_SELECT_TARGET)) return;
       const cell = cellAt(event.clientX, event.clientY);
       if (!cell) return;
+      clearPinned();
       cancelSelection();
-      press = {x: event.clientX, y: event.clientY, target: event.target, cell, end: cell, dragging: false, detail: event.detail || 1};
+      press = {
+        x: event.clientX, y: event.clientY, lastX: event.clientX, lastY: event.clientY,
+        target: event.target, cell, end: cell, dragging: false, detail: event.detail || 1,
+        vdoc: null, anchor: null, head: null, edgeDir: 0, expectDir: 0, expectUntil: 0,
+      };
       event.stopImmediatePropagation();
       event.preventDefault?.();
       terminalApi.focus?.(false);
@@ -306,20 +618,18 @@ window.T1000TerminalCopy = {
       if (typeof event.buttons === "number" && !(event.buttons & 1)) {
         const held = press;
         press = null;
-        if (held.dragging) {
-          selectRange(held.cell, held.end);
-          cancelSelection();
-          if (!copySelection()) showCopyNotice("Nothing to copy in that selection", false, false);
-        }
+        if (held.dragging) finalizeDrag(held);
+        else { stopEdgeScroll(); setDraggingAttr(false); }
         return;
       }
       if (!press.dragging && Math.abs(event.clientX - press.x) <= DRAG_SELECT_PX
           && Math.abs(event.clientY - press.y) <= DRAG_SELECT_PX) return;
-      press.dragging = true;
+      ensureDragStarted();
+      updateEdgeScroll(event.clientX, event.clientY);
       const end = cellAt(event.clientX, event.clientY);
-      if (end) press.end = end;
+      if (end) updatePressHeadFromCell(end);
       event.stopImmediatePropagation();
-      selectRange(press.cell, press.end);
+      renderPressHighlight();
     };
     const pressUp = event => {
       if (!press || event.button !== 0) return;
@@ -329,12 +639,21 @@ window.T1000TerminalCopy = {
         event.stopImmediatePropagation();
         event.preventDefault?.();
         const end = cellAt(event.clientX, event.clientY);
-        if (end) held.end = end;
-        selectRange(held.cell, held.end);
-        cancelSelection();
-        if (!copySelection()) showCopyNotice("Nothing to copy in that selection", false, false);
+        if (end) {
+          held.end = end;
+          if (held.vdoc && !held.edgeDir) {
+            const line = held.vdoc.scrolled
+              ? Math.max(held.vdoc.bandTop, Math.min(held.vdoc.bandBot, end.line))
+              : end.line;
+            held.head = {vrow: held.vdoc.topVrow + line, col: end.col};
+          }
+        }
+        finalizeDrag(held);
         return;
       }
+      stopEdgeScroll();
+      setDraggingAttr(false);
+      clearPinned();
       terminalApi.terminal?.clearSelection?.();
       terminalApi.focus?.(true);
       if (typeof window.MouseEvent !== "function") return;
@@ -349,7 +668,93 @@ window.T1000TerminalCopy = {
         replaying = false;
       }
     };
+    const restorePinnedHighlight = () => {
+      if (!pinnedSel || disposed) return;
+      if (pinnedSel.vdoc && pinnedSel.anchor && pinnedSel.head) {
+        renderVdocHighlight(pinnedSel.vdoc, pinnedSel.anchor, pinnedSel.head);
+      } else if (pinnedSel.start && pinnedSel.end) {
+        selectRange(pinnedSel.start, pinnedSel.end);
+      }
+    };
+    let restoreQueued = false;
+    const scheduleRestore = () => {
+      if (restoreQueued) return;
+      restoreQueued = true;
+      Promise.resolve().then(() => {
+        restoreQueued = false;
+        if (disposed || !mouseReporting()) return;
+        if (press && press.dragging) renderPressHighlight();
+        else if (!press && pinnedSel) restorePinnedHighlight();
+      });
+    };
+    const onHostWheelCapture = event => {
+      if (disposed || !mouseReporting()) return;
+      const dir = Math.sign(event.deltaY || 0);
+      if (press) {
+        ensureDragStarted();
+        if (dir) {
+          press.expectDir = dir;
+          press.expectUntil = Date.now() + SCROLL_EXPECT_MS;
+        }
+        scheduleRestore();
+      } else if (pinnedSel) {
+        if (dir) {
+          pinnedSel.expectDir = dir;
+          pinnedSel.expectUntil = Date.now() + SCROLL_EXPECT_MS;
+        }
+        scheduleRestore();
+      }
+    };
+    const onHostHoverBubble = event => {
+      if (disposed || press || !pinnedSel || !mouseReporting()) return;
+      if (typeof event.buttons === "number" && (event.buttons & 1)) return;
+      restorePinnedHighlight();
+    };
+    const onWriteParsed = () => {
+      if (disposed || !mouseReporting()) return;
+      const active = press && press.dragging ? press : pinnedSel;
+      if (!active || !active.vdoc) return;
+      const nextScreen = snapshotScreen();
+      if (!nextScreen) return;
+      const now = Date.now();
+      const expecting = now <= active.expectUntil;
+      if (expecting) {
+        const shift = detectScrollShift(active.vdoc.prevScreen, nextScreen, active.vdoc.slice, active.expectDir);
+        if (shift) {
+          applyVdocShift(active.vdoc, nextScreen, shift, active.anchor.vrow, active.head.vrow);
+          if (active === press) {
+            updatePressHeadFromCell(press.end);
+            renderPressHighlight();
+          } else {
+            restorePinnedHighlight();
+          }
+        }
+        // While expecting a scroll redraw, never overwrite prevScreen on a partial frame.
+        return;
+      }
+      active.vdoc.prevScreen = nextScreen;
+      if (active === press) renderPressHighlight();
+      else restorePinnedHighlight();
+    };
+    const terminalRef = terminalApi.terminal;
+    if (typeof terminalRef?.onWriteParsed === "function") {
+      subscriptions.push(terminalRef.onWriteParsed(onWriteParsed));
+    }
+    if (typeof terminalRef?.onResize === "function") {
+      subscriptions.push(terminalRef.onResize(() => {
+        clearPinned();
+        if (press) press.vdoc = null;
+      }));
+    }
+    if (typeof terminalRef?.buffer?.onBufferChange === "function") {
+      subscriptions.push(terminalRef.buffer.onBufferChange(() => {
+        clearPinned();
+        if (press) press.vdoc = null;
+      }));
+    }
     const cancelOnBlur = () => {
+      stopEdgeScroll();
+      setDraggingAttr(false);
       press = null;
       cancelSelection();
     };
@@ -362,6 +767,25 @@ window.T1000TerminalCopy = {
         // xterm finalizes mouse selection on document mouseup. At window
         // bubble time its selection is ready and the user gesture is active.
         if (!copySelection()) selectionTimer = window.setTimeout(copySelection, 0);
+        if (mouseReporting()) {
+          const t = terminalApi.terminal;
+          const pos = typeof t?.getSelectionPosition === "function" ? t.getSelectionPosition() : null;
+          const screen = snapshotScreen();
+          const selText = terminalApi.selection();
+          if (pos && screen && selText && selText.trim()) {
+            const vp = t.buffer?.active?.viewportY || 0;
+            const anchor = {vrow: Math.max(0, pos.start.y - vp), col: pos.start.x};
+            const head = {vrow: Math.max(0, pos.end.y - vp), col: Math.max(0, pos.end.x - 1)};
+            pinnedSel = {
+              vdoc: createVdoc(anchor.col, screen),
+              anchor, head,
+              start: {col: anchor.col, row: pos.start.y},
+              end: {col: head.col, row: pos.end.y},
+              text: selText,
+              expectDir: 0, expectUntil: 0,
+            };
+          }
+        }
       }
     };
     const pointerUp = event => {
@@ -381,13 +805,14 @@ window.T1000TerminalCopy = {
         if (disposed) return true;
         if (event.type !== "keydown" && event.type !== "keypress") return true;
         const key = (event.key || "").toLowerCase();
+        const activeSel = () => (pinnedSel && pinnedSel.text) ? pinnedSel.text : terminalApi.selection();
         // Ctrl+Shift+C copies selection instead of opening browser DevTools.
         if (event.ctrlKey && event.shiftKey && !event.altKey && !event.metaKey && key === "c") {
-          const sel = terminalApi.selection();
+          const sel = activeSel();
           if (sel && sel.trim()) {
             if (event.type === "keydown") {
               event.preventDefault?.();
-              copySelection();
+              copySelection(pinnedSel?.text || undefined);
             }
             return false;
           }
@@ -395,11 +820,12 @@ window.T1000TerminalCopy = {
         }
         // Selection-aware plain Ctrl+C copies & clears selection; without a selection sends ^C.
         if (event.ctrlKey && !event.shiftKey && !event.altKey && !event.metaKey && key === "c") {
-          const sel = terminalApi.selection();
+          const sel = activeSel();
           if (sel && sel.trim()) {
             if (event.type === "keydown") {
               event.preventDefault?.();
-              copySelection();
+              copySelection(pinnedSel?.text || undefined);
+              clearPinned();
               terminalApi.terminal?.clearSelection?.();
             }
             return false;
@@ -409,6 +835,10 @@ window.T1000TerminalCopy = {
         // On non-Mac, let Ctrl+V and Ctrl+Shift+V reach the browser so native paste runs.
         if (!isMac && event.ctrlKey && !event.altKey && !event.metaKey && key === "v") {
           return false;
+        }
+        if (event.type === "keydown" && pinnedSel && !event.ctrlKey && !event.altKey && !event.metaKey
+            && !MODIFIER_KEYS.has(event.key)) {
+          clearPinned();
         }
         return true;
       });
@@ -654,6 +1084,8 @@ window.T1000TerminalCopy = {
     host.addEventListener("pointerdown", selectionDown);
     host.addEventListener("mousedown", selectionDown);
     host.addEventListener("mousedown", pressDown, true);
+    host.addEventListener("wheel", onHostWheelCapture, true);
+    host.addEventListener("mousemove", onHostHoverBubble);
     window.addEventListener("mousemove", pressMove, true);
     window.addEventListener("mouseup", pressUp, true);
     if (typeof options.uploadImageUrl === "function") {
@@ -668,12 +1100,17 @@ window.T1000TerminalCopy = {
 
     return () => {
       disposed = true;
+      stopEdgeScroll();
+      setDraggingAttr(false);
       press = null;
+      clearPinned();
       cancelSelection();
       window.clearTimeout(copyNoticeTimer);
       host.removeEventListener("pointerdown", selectionDown);
       host.removeEventListener("mousedown", selectionDown);
       host.removeEventListener("mousedown", pressDown, true);
+      host.removeEventListener("wheel", onHostWheelCapture, true);
+      host.removeEventListener("mousemove", onHostHoverBubble);
       window.removeEventListener("mousemove", pressMove, true);
       window.removeEventListener("mouseup", pressUp, true);
       if (typeof options.uploadImageUrl === "function") {
@@ -687,6 +1124,9 @@ window.T1000TerminalCopy = {
       window.removeEventListener("blur", cancelOnBlur);
       if (hasKeyHandler) {
         terminalApi.terminal.attachCustomKeyEventHandler(() => true);
+      }
+      for (const sub of subscriptions) {
+        try { sub?.dispose?.(); } catch (_ignored) {}
       }
       copyRetry.removeEventListener("click", onRetryClick);
       try { oscHandler?.dispose?.(); } catch (_ignored) {}
