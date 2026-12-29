@@ -72,6 +72,7 @@ _AGY_MODEL_RE = re.compile(r"^[A-Za-z0-9 .()_:/-]{1,80}$")
 _CODEX_LOCAL_ROOT = "/warp/projects/softwares/codex-local"
 _LOCAL_BIN_DIR = Path("/home/arch/.local/bin")
 _OPENCODE2_BIN = _LOCAL_BIN_DIR / "opencode2"
+_PERPLEXITY_BIN = _LOCAL_BIN_DIR / "perplexity"
 _CODEX_LOCAL_BIN = _LOCAL_BIN_DIR / "codex-local"
 _CODEX_LOCAL_NO_SKILL_BIN = Path(_CODEX_LOCAL_ROOT) / "bin" / "codex-local-no-skill"
 _OPENCODE2_NONINTERACTIVE = frozenset(
@@ -411,6 +412,16 @@ def _managed_codex_observation_argv(
                 continue
         cleaned.append(token)
         index += 1
+    if (
+        len(cleaned) >= 3
+        and cleaned[-1] == "Continue the interrupted task."
+        and _canonical_codex_session_id(cleaned[-2]) is not None
+    ):
+        stat_info = _parse_stat(pid)
+        ppid = int(stat_info.get("ppid", -1)) if stat_info else -1
+        pargv = _process_argv(ppid) if ppid > 1 else None
+        if pargv and any(str(tok).endswith("/codex-caam/automatic.py") for tok in pargv):
+            cleaned.pop()
     return tuple(cleaned)
 
 
@@ -1271,6 +1282,138 @@ def _agy_recovery_metadata(
     return shlex.join(parts), cwd
 
 
+def _extract_perplexity_resume_arg(args: Sequence[str]) -> tuple[bool, str | None]:
+    """Return (is_interactive_computer, resume_uuid) for perplexity CLI argv."""
+
+    index = 0
+    while index < len(args):
+        tok = str(args[index])
+        if tok in {"-h", "--help", "-V", "--version", "--json", "--non-interactive"}:
+            return False, None
+        if tok == "--debug":
+            index += 1
+            continue
+        if tok.startswith("-"):
+            return False, None
+        if tok != "computer":
+            return False, None
+        index += 1
+        break
+    else:
+        return False, None
+
+    value_opts = {
+        "--attach", "--device", "-m", "--model", "--effort", "--skill",
+        "--project", "--fork", "--side", "-C", "--cwd", "--add-dir",
+    }
+    resume_id: str | None = None
+    while index < len(args):
+        tok = str(args[index])
+        if tok == "--":
+            break
+        if tok in {
+            "-h", "--help", "-V", "--version", "--json", "--non-interactive",
+            "--incognito", "-p", "--prompt",
+        } or tok.startswith("--prompt="):
+            return False, None
+        if tok in value_opts:
+            index += 2
+            continue
+        if tok == "--resume":
+            if index + 1 < len(args) and not str(args[index + 1]).startswith("-"):
+                cand = _canonical_codex_session_id(str(args[index + 1]).strip())
+                if cand is not None:
+                    resume_id = cand
+                index += 2
+                continue
+            index += 1
+            continue
+        if tok.startswith("--resume="):
+            cand = _canonical_codex_session_id(tok.partition("=")[2].strip())
+            if cand is not None:
+                resume_id = cand
+            index += 1
+            continue
+        if tok.startswith("-"):
+            index += 1
+            continue
+        # Any subcommand after `computer` (exec, session, status, ...) is non-interactive.
+        return False, None
+    return True, resume_id
+
+
+def _perplexity_live_session_id(pid: int, home: str | None) -> str | None:
+    """Resolve the active task UUID from Perplexity's process-bound live lock."""
+
+    try:
+        fd_names = os.listdir(f"{_PROC}/{pid}/fd")
+    except (FileNotFoundError, ProcessLookupError, PermissionError, OSError):
+        return None
+    expected_dir = (
+        os.path.normpath(str(Path(home) / ".perplexity" / "computer" / "runtime" / "prod" / "live"))
+        if home and Path(home).is_absolute()
+        else None
+    )
+    locks: set[Path] = set()
+    for fd_name in fd_names:
+        try:
+            target = Path(os.readlink(f"{_PROC}/{pid}/fd/{fd_name}"))
+        except (FileNotFoundError, ProcessLookupError, PermissionError, OSError):
+            continue
+        if target.suffix != ".lock" or target.parent.name != "live":
+            continue
+        if expected_dir is not None and os.path.normpath(str(target.parent)) != expected_dir:
+            continue
+        instance_id = _canonical_codex_session_id(target.stem)
+        if instance_id is None or target.stem != instance_id:
+            continue
+        locks.add(target)
+    if len(locks) != 1:
+        return None
+    lock_path = next(iter(locks))
+    instance_id = lock_path.stem
+    json_path = lock_path.with_suffix(".json")
+    try:
+        raw, _info = _owned_regular_prefix(json_path, 65536)
+        payload = json.loads(raw.decode("utf-8"))
+    except (OSError, ValueError, TypeError, json.JSONDecodeError):
+        return None
+    if not isinstance(payload, dict) or payload.get("instance_id") != instance_id:
+        return None
+    task = payload.get("task")
+    if not isinstance(task, dict):
+        return None
+    return _canonical_codex_session_id(task.get("id"))
+
+
+def _perplexity_recovery_metadata(
+    pid: int,
+    argv: Sequence[str],
+) -> tuple[str, str] | None:
+    if not argv:
+        return None
+    name = Path(str(argv[0])).name
+    if name != "perplexity":
+        exe = _process_exe(pid)
+        if exe is None or Path(exe).name != "perplexity":
+            return None
+    is_interactive, argv_resume_id = _extract_perplexity_resume_arg(argv[1:])
+    if not is_interactive:
+        return None
+    if not (_PERPLEXITY_BIN.exists() and os.access(_PERPLEXITY_BIN, os.X_OK)):
+        return None
+    if not _is_foreground_tty(_parse_stat(pid)):
+        return None
+    cwd = _process_cwd(pid)
+    if not cwd:
+        return None
+    env = _process_environment(pid) or {}
+    session_id = _perplexity_live_session_id(pid, env.get("HOME")) or argv_resume_id
+    if session_id is not None:
+        return shlex.join([str(_PERPLEXITY_BIN), "computer", "--resume", session_id]), cwd
+    return shlex.join([str(_PERPLEXITY_BIN), "computer"]), cwd
+
+
 def _safe_interactive_tui_recovery_metadata(
     pid: int,
     argv: Sequence[str],
@@ -1446,6 +1589,20 @@ def observe_recovery_metadata(
                     )
                 )
             return True, *oc2
+
+        pplx = _perplexity_recovery_metadata(pid, argv)
+        if pplx is not None:
+            if owner_callback is not None:
+                owner_callback(
+                    _make_owner_revalidator(
+                        pid,
+                        proc_identity,
+                        argv,
+                        lambda p=pid, a=tuple(argv): _perplexity_recovery_metadata(p, a),
+                        pplx,
+                    )
+                )
+            return True, *pplx
 
         claude_session_id = _primary_claude_session_id(pid) if _claude_process(argv) else None
         if claude_session_id is not None:

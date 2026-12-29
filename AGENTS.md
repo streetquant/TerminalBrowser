@@ -3,6 +3,9 @@
 ## Scope and safety
 
 Use this repository's actual root, currently `/warp/projects/softwares/termdeck`.
+Always maintain only the single shared `main` branch; never create extra local
+branches or git worktrees. Coordinate concurrent edits on `main` through Agent
+Mail `file_reservation_paths`.
 Runtime state is colocated in `.termdeck/`. User-visible branding is t1000;
 internal package/service/storage names remain unchanged unless authorized.
 This is not a Codex runtime task.

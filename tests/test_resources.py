@@ -875,6 +875,28 @@ def test_codex_and_codex_local_compute_fabric_and_post_resume_flags(tmp_path, mo
         "/workspace/target",
     )
 
+    # codex-caam/automatic.py account-rotation continuation prompt must be stripped so recovery is preserved.
+    auto_argv = (*global_argv, "Continue the interrupted task.")
+    monkeypatch.setattr(resources_module, "process_tree", lambda _: [100, 150, 200])
+    monkeypatch.setattr(
+        resources_module,
+        "_parse_stat",
+        lambda p: {"tty_nr": 5, "pgrp": 200, "tpgid": 200, "starttime": 77, "ppid": 150 if p == 200 else 100},
+    )
+    monkeypatch.setattr(
+        resources_module,
+        "_process_argv",
+        lambda p: ("/bin/bash",) if p == 100 else (
+            ("/usr/bin/python3", "-I", "/home/arch/codex-caam/automatic.py", "run", "--yolo", "resume", session_id)
+            if p == 150 else auto_argv
+        ),
+    )
+    assert resources_module.observe_recovery_metadata(100) == (
+        True,
+        f"codex --dangerously-bypass-approvals-and-sandbox resume {session_id}",
+        "/workspace/target",
+    )
+
 
 def test_agy_opencode2_safe_tui_and_anti_wipe_guard(tmp_path, monkeypatch):
     conv_id = "5ad6ae5f-356d-4aa7-abac-6950b06729e2"
@@ -971,3 +993,102 @@ def test_agy_opencode2_safe_tui_and_anti_wipe_guard(tmp_path, monkeypatch):
     assert recovery_command_specificity("/home/arch/.local/bin/opencode2") == 1
     assert recovery_command_specificity(f"/home/arch/.local/bin/agy-shayanfromiisc --conversation={conv_id}") == 3
     assert recovery_command_specificity("/home/arch/.local/bin/agy-shayanfromiisc") == 1
+
+
+def test_perplexity_recovery_metadata_live_lock_argv_and_non_interactive(tmp_path, monkeypatch):
+    instance_id = "aa80818f-677d-4781-bd9b-74d5554448c5"
+    argv_task_id = "70dbd385-6bc9-41ad-84d2-a36544eff6bd"
+    switched_task_id = "7d98194c-fd9f-454f-b200-6fb02a9556d2"
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    pplx_bin = bin_dir / "perplexity"
+    pplx_bin.write_text("#!/bin/sh\n")
+    pplx_bin.chmod(0o700)
+
+    home = tmp_path / "home"
+    live_dir = home / ".perplexity" / "computer" / "runtime" / "prod" / "live"
+    live_dir.mkdir(parents=True)
+    lock_path = live_dir / f"{instance_id}.lock"
+    lock_path.write_text("")
+    json_path = live_dir / f"{instance_id}.json"
+    json_path.write_text(
+        json.dumps(
+            {
+                "instance_id": instance_id,
+                "task": {"id": switched_task_id, "title": "Switched Task"},
+                "cwd": "/warp/work",
+            }
+        )
+    )
+    json_path.chmod(0o600)
+
+    proc = tmp_path / "proc"
+    fd_dir = proc / "400" / "fd"
+    fd_dir.mkdir(parents=True)
+    (fd_dir / "10").symlink_to(lock_path)
+    (proc / "400" / "environ").write_bytes(f"HOME={home}\0".encode())
+
+    monkeypatch.setattr(resources_module, "_PROC", str(proc))
+    monkeypatch.setattr(resources_module, "_PERPLEXITY_BIN", pplx_bin)
+    monkeypatch.setattr(resources_module, "_process_cwd", lambda _: "/warp/work")
+    monkeypatch.setattr(resources_module, "process_tree", lambda _: [100, 400])
+    monkeypatch.setattr(
+        resources_module,
+        "_parse_stat",
+        lambda p: {"tty_nr": 12, "pgrp": p, "tpgid": p, "starttime": 88, "ppid": 100},
+    )
+
+    # Live lock task.id takes precedence over initial --resume argv (session switch).
+    checks = []
+    monkeypatch.setattr(
+        resources_module,
+        "_process_argv",
+        lambda p: ("/bin/bash",) if p == 100 else ("perplexity", "computer", "--resume", argv_task_id),
+    )
+    assert resources_module.observe_recovery_metadata(100, owner_callback=checks.append) == (
+        True,
+        f"{pplx_bin} computer --resume {switched_task_id}",
+        "/warp/work",
+    )
+    assert len(checks) == 1 and checks[0]()
+
+    # Hydrating live JSON (task: null) falls back to argv --resume UUID.
+    json_path.write_text(json.dumps({"instance_id": instance_id, "task": None, "cwd": "/warp/work"}))
+    assert resources_module.observe_recovery_metadata(100) == (
+        True,
+        f"{pplx_bin} computer --resume {argv_task_id}",
+        "/warp/work",
+    )
+
+    # Brand new interactive `perplexity computer` without task yet emits bare computer (specificity 1).
+    monkeypatch.setattr(
+        resources_module,
+        "_process_argv",
+        lambda p: ("/bin/bash",) if p == 100 else ("perplexity", "computer"),
+    )
+    assert resources_module.observe_recovery_metadata(100) == (
+        True,
+        f"{pplx_bin} computer",
+        "/warp/work",
+    )
+
+    # Non-interactive / incognito invocations must NOT be recorded as recovery commands.
+    for bad_argv in (
+        ("perplexity", "computer", "exec", "hello"),
+        ("perplexity", "computer", "-p", "secret prompt"),
+        ("perplexity", "computer", "--incognito"),
+        ("perplexity", "doctor"),
+        ("perplexity", "--json", "computer"),
+    ):
+        monkeypatch.setattr(
+            resources_module,
+            "_process_argv",
+            lambda p, a=bad_argv: ("/bin/bash",) if p == 100 else a,
+        )
+        assert resources_module.observe_recovery_metadata(100) == (True, None, None)
+
+    from termdeck.session_recipe import recovery_command_specificity
+
+    assert recovery_command_specificity(f"{pplx_bin} computer --resume {switched_task_id}") == 3
+    assert recovery_command_specificity(f"{pplx_bin} computer") == 1

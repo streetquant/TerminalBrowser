@@ -180,6 +180,8 @@ class RecoveryCoordinator:
         wall_clock: Callable[[], float] = time.time,
         allow_auth_scope_rebind: bool = True,
         readiness_failure_grace: float = 0.0,
+        perplexity_stagger_seconds: float = 8.0,
+        agy_stagger_seconds: float = 2.5,
     ) -> None:
         if max_workers is None:
             max_workers = os.environ.get(
@@ -215,6 +217,16 @@ class RecoveryCoordinator:
         if not math.isfinite(readiness_failure_grace) or readiness_failure_grace < 0:
             raise ValueError("invalid readiness failure grace")
         self.readiness_failure_grace = min(float(readiness_failure_grace), self.readiness_timeout)
+        if not math.isfinite(perplexity_stagger_seconds) or perplexity_stagger_seconds < 0:
+            raise ValueError("invalid perplexity stagger timing")
+        self.perplexity_stagger_seconds = float(perplexity_stagger_seconds)
+        self._perplexity_launch_lock = threading.Lock()
+        self._last_perplexity_launch_at: float | None = None
+        if not math.isfinite(agy_stagger_seconds) or agy_stagger_seconds < 0:
+            raise ValueError("invalid agy stagger timing")
+        self.agy_stagger_seconds = float(agy_stagger_seconds)
+        self._agy_launch_lock = threading.Lock()
+        self._last_agy_launch_by_slot: dict[str, float] = {}
         self.owner_id = self._new_owner_id()
         self.max_workers = max_workers
         self._lock = threading.RLock()
@@ -1771,6 +1783,8 @@ class RecoveryCoordinator:
             exists = getattr(self.backend, "session_exists", None)
             if not callable(exists) or bool(exists(record)):
                 raise TmuxError("existing recovery target did not become ready")
+        self._pace_perplexity_launch(record, request)
+        self._pace_agy_launch(record, request)
         create_at_grid = getattr(self.backend, "create_or_resume_at_grid", None)
         if request.initial_grid is not None and callable(create_at_grid):
             columns, rows = request.initial_grid
@@ -1815,6 +1829,79 @@ class RecoveryCoordinator:
         if observed is None or int(observed) != int(pid):
             return False
         return self._payload_ready(record, int(pid))
+
+    @staticmethod
+    def _is_perplexity_recovery(record) -> bool:
+        values = (
+            getattr(record, "command", ""),
+            getattr(record, "recovery_command", ""),
+        )
+        for value in values:
+            raw = str(value or "").strip()
+            if not raw:
+                continue
+            try:
+                tokens = shlex.split(raw)
+            except ValueError:
+                tokens = raw.split()
+            for token in tokens:
+                name = str(token).rsplit("/", 1)[-1].casefold()
+                if name == "perplexity":
+                    return True
+        return False
+
+    def _pace_perplexity_launch(self, record, request: _Request) -> None:
+        if self.perplexity_stagger_seconds <= 0 or not self._is_perplexity_recovery(record):
+            return
+        with self._perplexity_launch_lock:
+            while True:
+                self._raise_if_cancelled(request)
+                now = float(self.clock())
+                last = self._last_perplexity_launch_at
+                if last is None or (now - last) >= self.perplexity_stagger_seconds:
+                    self._last_perplexity_launch_at = now
+                    return
+                remaining = min(0.5, self.perplexity_stagger_seconds - (now - last))
+                if request.cancelled.wait(max(0.0, remaining)):
+                    self._raise_if_cancelled(request)
+
+    @staticmethod
+    def _agy_recovery_slot(record) -> str | None:
+        values = (
+            getattr(record, "recovery_command", ""),
+            getattr(record, "command", ""),
+        )
+        for value in values:
+            raw = str(value or "").strip()
+            if not raw:
+                continue
+            try:
+                tokens = shlex.split(raw)
+            except ValueError:
+                tokens = raw.split()
+            for token in tokens:
+                name = str(token).rsplit("/", 1)[-1].casefold()
+                if name == "agy" or name.startswith("agy-"):
+                    return name
+        return None
+
+    def _pace_agy_launch(self, record, request: _Request) -> None:
+        if self.agy_stagger_seconds <= 0:
+            return
+        slot = self._agy_recovery_slot(record)
+        if slot is None:
+            return
+        with self._agy_launch_lock:
+            while True:
+                self._raise_if_cancelled(request)
+                now = float(self.clock())
+                last = self._last_agy_launch_by_slot.get(slot)
+                if last is None or (now - last) >= self.agy_stagger_seconds:
+                    self._last_agy_launch_by_slot[slot] = now
+                    return
+                remaining = min(0.5, self.agy_stagger_seconds - (now - last))
+                if request.cancelled.wait(max(0.0, remaining)):
+                    self._raise_if_cancelled(request)
 
     @staticmethod
     def _is_codex_recovery(record) -> bool:

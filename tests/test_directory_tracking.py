@@ -528,3 +528,148 @@ def test_real_tmux_saved_app_survives_server_loss_and_returns_to_shell(tmp_path,
     finally:
         subprocess.run(("/usr/bin/tmux", "kill-server"), capture_output=True, timeout=5)
         store.close()
+
+
+def test_save_recovery_metadata_anti_wipe_grace_and_shutdown_guard(tmp_path):
+    from termdeck.directory_tracking import save_recovery_metadata
+    from termdeck.recovery_authority_context import RecoveryObservationBatch
+
+    work = tmp_path / "work"
+    work.mkdir()
+    store = SessionStore(tmp_path / "sessions.sqlite3", provision_auth_scopes=False)
+    try:
+        record = store.create(name="codex-tab", tag="test", cwd=str(work), command="/bin/bash")
+        record = store.update(
+            record.id,
+            status="running",
+            recovery_command="codex --yolo resume 01a2b517-9341-7bc1-8ed1-a6aead79288d",
+            recovery_cwd=str(work),
+        )
+        now = [100.0]
+        observed = [(None, None)]
+        fp_state = [("idle",)]
+        backend = SimpleNamespace(
+            process_tree_fingerprints=lambda recs: {r.id: fp_state[0] for r in recs},
+            recovery_observations=lambda recs, **_kw: RecoveryObservationBatch(
+                {r.id: observed[0] for r in recs}, {}
+            ),
+        )
+
+        # First bare-shell observation (e.g. SIGTERM killed app) must NOT clear.
+        assert save_recovery_metadata(
+            store, backend, tmp_path / "dur",
+            clear_grace_seconds=15.0, clear_confirm_polls=2, clock=lambda: now[0]
+        ) == 0
+        assert store.get(record.id).recovery_command is not None
+
+        # Second bare-shell observation before 15s grace window still preserves recovery_command.
+        now[0] = 110.0
+        assert save_recovery_metadata(
+            store, backend, tmp_path / "dur",
+            clear_grace_seconds=15.0, clear_confirm_polls=2, clock=lambda: now[0]
+        ) == 0
+        assert store.get(record.id).recovery_command is not None
+
+        # Shutdown guard suppresses clearing even after grace window expires.
+        now[0] = 130.0
+        assert save_recovery_metadata(
+            store, backend, tmp_path / "dur", allow_clear=False,
+            clear_grace_seconds=15.0, clear_confirm_polls=2, clock=lambda: now[0]
+        ) == 0
+        assert store.get(record.id).recovery_command is not None
+        assert save_recovery_metadata(
+            store, backend, tmp_path / "dur", abort_clear=lambda: True,
+            clear_grace_seconds=15.0, clear_confirm_polls=2, clock=lambda: now[0]
+        ) == 0
+        assert store.get(record.id).recovery_command is not None
+
+        # If the app reappears, the pending idle timer resets.
+        observed[0] = ("codex --yolo resume 01a2b517-9341-7bc1-8ed1-a6aead79288d", str(work))
+        fp_state[0] = ("app",)
+        save_recovery_metadata(
+            store, backend, tmp_path / "dur",
+            clear_grace_seconds=15.0, clear_confirm_polls=2, clock=lambda: now[0]
+        )
+        assert not getattr(backend, "_recovery_clear_pending", {})
+
+        # Genuine sustained idle (>=2 polls spanning >=15s) clears cleanly.
+        observed[0] = (None, None)
+        fp_state[0] = ("idle2",)
+        now[0] = 200.0
+        assert save_recovery_metadata(
+            store, backend, tmp_path / "dur",
+            clear_grace_seconds=15.0, clear_confirm_polls=2, clock=lambda: now[0]
+        ) == 0
+        assert store.get(record.id).recovery_command is not None
+        now[0] = 216.0
+        assert save_recovery_metadata(
+            store, backend, tmp_path / "dur",
+            clear_grace_seconds=15.0, clear_confirm_polls=2, clock=lambda: now[0]
+        ) == 1
+        assert store.get(record.id).recovery_command is None
+    finally:
+        store.close()
+
+
+def test_recovery_coordinator_staggers_perplexity_launches():
+    import threading
+    from termdeck.recovery_coordinator import RecoveryCoordinator
+
+    now = [100.0]
+    waits = []
+
+    class FakeEvent:
+        def __init__(self):
+            self._set = False
+
+        def is_set(self):
+            return self._set
+
+        def wait(self, timeout):
+            waits.append(timeout)
+            now[0] += timeout
+            return False
+
+    coord = RecoveryCoordinator(
+        SimpleNamespace(),
+        max_workers=2,
+        clock=lambda: now[0],
+        perplexity_stagger_seconds=8.0,
+    )
+    try:
+        pplx_rec = SimpleNamespace(
+            command="/bin/bash",
+            recovery_command="/home/arch/.local/bin/perplexity computer --resume 70dbd385-6bc9-41ad-84d2-a36544eff6bd",
+        )
+        codex_rec = SimpleNamespace(
+            command="/bin/bash",
+            recovery_command="codex --yolo resume 01a2b517-9341-7bc1-8ed1-a6aead79288d",
+        )
+        assert coord._is_perplexity_recovery(pplx_rec) is True
+        assert coord._is_perplexity_recovery(codex_rec) is False
+
+        req = SimpleNamespace(cancelled=FakeEvent(), claim_lost=FakeEvent())
+        # Non-perplexity never waits.
+        coord._pace_perplexity_launch(codex_rec, req)
+        assert waits == []
+        # First perplexity launches immediately (0ms delay).
+        coord._pace_perplexity_launch(pplx_rec, req)
+        assert waits == []
+        # Second perplexity waits until 8.0s stagger elapses.
+        coord._pace_perplexity_launch(pplx_rec, req)
+        assert round(sum(waits), 3) == 8.0
+
+        # Per-slot agy stagger: first per slot is immediate, second on same slot waits 2.5s,
+        # different slot does not wait.
+        waits.clear()
+        agy_a1 = SimpleNamespace(command="/bin/bash", recovery_command="/home/arch/.local/bin/agy-nihilist --conversation=a")
+        agy_a2 = SimpleNamespace(command="/bin/bash", recovery_command="/home/arch/.local/bin/agy-nihilist --conversation=b")
+        agy_b1 = SimpleNamespace(command="/bin/bash", recovery_command="/home/arch/.local/bin/agy-vikramstirner --conversation=c")
+        coord._pace_agy_launch(agy_a1, req)
+        assert waits == []
+        coord._pace_agy_launch(agy_b1, req)
+        assert waits == []
+        coord._pace_agy_launch(agy_a2, req)
+        assert round(sum(waits), 3) == 2.5
+    finally:
+        coord.shutdown(wait=True, timeout=1.0)

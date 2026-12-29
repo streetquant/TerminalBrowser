@@ -17,6 +17,8 @@ from .session_store import SessionStore
 from .tmux_backend import TmuxBackend
 
 SERVICE = "termdeck-directory-tracker.service"
+_RECOVERY_CLEAR_GRACE_SECONDS = 15.0
+_RECOVERY_CLEAR_CONFIRM_POLLS = 2
 
 
 def _notify_watchdog():
@@ -68,8 +70,27 @@ def save_directories(store: SessionStore, backend: TmuxBackend, *, records=None)
     return {"selected": len(running), "updated": changed, "failed": failed}
 
 
-def save_recovery_metadata(store, backend, root, *, records=None, force_all: bool = False):
-    """Observe app-native IDs without a UI; retain history before recipe changes."""
+def save_recovery_metadata(
+    store,
+    backend,
+    root,
+    *,
+    records=None,
+    force_all: bool = False,
+    allow_clear: bool = True,
+    abort_clear=None,
+    clear_grace_seconds: float = 0.0,
+    clear_confirm_polls: int = 1,
+    clock=time.monotonic,
+):
+    """Observe app-native IDs without a UI; retain history before recipe changes.
+
+    Clearing a previously persisted ``recovery_command`` requires sustained
+    bare-shell confirmation (multiple consecutive observations spanning the
+    grace window) and is suppressed during shutdown so a SIGTERM race where a
+    CLI app exits before the directory tracker stops can never wipe recovery
+    metadata.
+    """
     from .session_durability import _atomic, _directory, _sync
     from uuid import uuid4
     from .recovery_authority_context import record_cas
@@ -77,11 +98,15 @@ def save_recovery_metadata(store, backend, root, *, records=None, force_all: boo
     running = [r for r in source_records if not r.external and r.status == "running"]
     if not running:
         return 0
-    now_mono = time.monotonic()
+    now_mono = float(clock())
     fp_cache = getattr(backend, "_recovery_fp_cache", None)
     if not isinstance(fp_cache, dict):
         fp_cache = {}
         backend._recovery_fp_cache = fp_cache
+    clear_pending = getattr(backend, "_recovery_clear_pending", None)
+    if not isinstance(clear_pending, dict):
+        clear_pending = {}
+        backend._recovery_clear_pending = clear_pending
     live_fps = (
         backend.process_tree_fingerprints(running)
         if not force_all and hasattr(backend, "process_tree_fingerprints")
@@ -94,7 +119,12 @@ def save_recovery_metadata(store, backend, root, *, records=None, force_all: boo
             if fp is None:
                 continue
             cached = fp_cache.get(record.id)
-            if cached is not None and cached[0] == fp and (now_mono - cached[1]) < 30.0:
+            if (
+                record.id not in clear_pending
+                and cached is not None
+                and cached[0] == fp
+                and (now_mono - cached[1]) < 30.0
+            ):
                 continue
             candidates.append(record)
     else:
@@ -102,22 +132,40 @@ def save_recovery_metadata(store, backend, root, *, records=None, force_all: boo
     if not candidates:
         return 0
     batch = backend.recovery_observations(candidates, native_capture=True)
-    if live_fps is not None:
-        observed_at = time.monotonic()
-        for record in candidates:
-            if record.id in batch.metadata and record.id in live_fps:
-                fp_cache[record.id] = (live_fps[record.id], observed_at)
+    deferred_clears: set[str] = set()
     if not batch.metadata:
         return 0
     updates = []
     by_id = {record.id: record for record in candidates}
     try:
         store.conn.execute("BEGIN IMMEDIATE")
+        obs_mono = float(clock())
         for session_id, (command, cwd) in batch.metadata.items():
             previous = by_id.get(session_id)
             current = store.get(session_id)
             if previous is None or current is None or record_cas(current) != record_cas(previous):
                 continue
+            if command:
+                clear_pending.pop(session_id, None)
+            elif previous.recovery_command:
+                if not allow_clear or (callable(abort_clear) and abort_clear()):
+                    deferred_clears.add(session_id)
+                    continue
+                if clear_grace_seconds > 0.0 or clear_confirm_polls > 1:
+                    pending = clear_pending.get(session_id)
+                    if pending is None or pending[0] != previous.recovery_command:
+                        clear_pending[session_id] = (previous.recovery_command, obs_mono, 1)
+                        deferred_clears.add(session_id)
+                        continue
+                    prev_cmd, first_idle_at, poll_count = pending
+                    poll_count += 1
+                    clear_pending[session_id] = (prev_cmd, first_idle_at, poll_count)
+                    if poll_count < clear_confirm_polls or (obs_mono - first_idle_at) < clear_grace_seconds:
+                        deferred_clears.add(session_id)
+                        continue
+                    clear_pending.pop(session_id, None)
+            else:
+                clear_pending.pop(session_id, None)
             changed = (command != previous.recovery_command or (cwd if command else None) != previous.recovery_cwd)
             if not changed and live_fps is not None:
                 continue
@@ -130,6 +178,18 @@ def save_recovery_metadata(store, backend, root, *, records=None, force_all: boo
                 _atomic(directory / (str(time.time_ns()) + "-" + uuid4().hex + ".json"),
                         json.dumps(dict(session_id=session_id, command=command, cwd=cwd)).encode())
             updates.append((session_id, command, cwd))
+        if callable(abort_clear) and abort_clear():
+            updates = [
+                item for item in updates
+                if item[1] is not None or not by_id[item[0]].recovery_command
+            ]
+        if live_fps is not None:
+            observed_at = float(clock())
+            for record in candidates:
+                if record.id in deferred_clears:
+                    fp_cache.pop(record.id, None)
+                elif record.id in batch.metadata and record.id in live_fps:
+                    fp_cache[record.id] = (live_fps[record.id], observed_at)
         if not updates:
             store.conn.rollback()
             return 0
@@ -435,7 +495,16 @@ def main(argv=None) -> int:
                 next_recorder_pass = now + 3.0
                 try:
                     maintain_recorders(store, backend, args.db.parent / "durability", recorders, records=records)
-                    save_recovery_metadata(store, backend, args.db.parent / "durability", records=records)
+                    save_recovery_metadata(
+                        store,
+                        backend,
+                        args.db.parent / "durability",
+                        records=records,
+                        allow_clear=not stopped.is_set(),
+                        abort_clear=stopped.is_set,
+                        clear_grace_seconds=0.0 if args.once else _RECOVERY_CLEAR_GRACE_SECONDS,
+                        clear_confirm_polls=1 if args.once else _RECOVERY_CLEAR_CONFIRM_POLLS,
+                    )
                 except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
                     result["failed"] += 1
                     print(json.dumps({"action": "record-output", "failed": True, "error_type": type(exc).__name__}), flush=True)
