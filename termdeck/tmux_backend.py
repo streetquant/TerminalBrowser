@@ -2272,6 +2272,12 @@ class TmuxBackend:
                 }
             )
 
+        if self._agy_command_has_file_oauth_token(
+            command,
+            home_dir=environment.get("HOME"),
+        ):
+            environment.setdefault("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1")
+
         # Configured tasks retain their authenticated entrypoint and its exit
         # status; a rejected plan must not turn into an implicit shell launch.
         if record.tag != "web-agent" and not self._command_is_interactive_shell(command):
@@ -2299,6 +2305,48 @@ class TmuxBackend:
             checkpoint=checkpoint,
             application_native_resume=native_resume,
         )
+
+    @staticmethod
+    def _agy_command_has_file_oauth_token(
+        command: str,
+        *,
+        home_dir: str | None = None,
+        profiles_root: Path | None = None,
+    ) -> bool:
+        raw = str(command or "").strip()
+        if not raw:
+            return False
+        try:
+            tokens = shlex.split(raw)
+        except ValueError:
+            tokens = raw.split()
+        slot_cmd: str | None = None
+        for token in tokens:
+            name = str(token).rsplit("/", 1)[-1].casefold()
+            if name == "agy" or (name.startswith("agy-") and name != "agy-tab"):
+                slot_cmd = name
+                break
+        if slot_cmd is None:
+            return False
+        base_home = Path(home_dir) if home_dir else Path.home()
+        if slot_cmd.startswith("agy-"):
+            slot_name = slot_cmd.removeprefix("agy-")
+            root = (
+                profiles_root
+                if profiles_root is not None
+                else base_home / ".local" / "share" / "caam" / "profiles" / "agy"
+            )
+            cli_dir = root / slot_name / "home" / ".gemini" / "antigravity-cli"
+        else:
+            cli_dir = base_home / ".gemini" / "antigravity-cli"
+        for filename in ("antigravity-oauth-token", "antigravity-oauth-token-unified"):
+            candidate = cli_dir / filename
+            try:
+                if candidate.is_file() and not candidate.is_symlink() and candidate.stat().st_size > 0:
+                    return True
+            except OSError:
+                continue
+        return False
 
     def _respawn_dead_pane(
         self,
@@ -3172,7 +3220,10 @@ class TmuxBackend:
         if raw_codex_home and lifetime_lease is not None:
             lifetime_lease.release()
         self._run(launch_args)
-        # Make the session visually clean when attached.
+        # Make the session visually clean and avoid wasted status-bar/rename polls.
+        self._run(["set-option", "-g", "status", "off"], check=False)
+        self._run(["set-option", "-g", "status-interval", "0"], check=False)
+        self._run(["set-window-option", "-g", "automatic-rename", "off"], check=False)
         self._run(["set-option", "-t", record.tmux_name, "status", "off"], check=False)
         self._run(["set-option", "-t", record.tmux_name, "remain-on-exit", "on"], check=False)
         self.invalidate_cache()

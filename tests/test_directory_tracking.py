@@ -659,7 +659,7 @@ def test_recovery_coordinator_staggers_perplexity_launches():
         coord._pace_perplexity_launch(pplx_rec, req)
         assert round(sum(waits), 3) == 8.0
 
-        # Per-slot agy stagger: first per slot is immediate, second on same slot waits 2.5s,
+        # Per-slot agy stagger: first per slot is immediate, second on same slot waits 6.0s,
         # different slot does not wait.
         waits.clear()
         agy_a1 = SimpleNamespace(command="/bin/bash", recovery_command="/home/arch/.local/bin/agy-nihilist --conversation=a")
@@ -670,6 +670,6 @@ def test_recovery_coordinator_staggers_perplexity_launches():
         coord._pace_agy_launch(agy_b1, req)
         assert waits == []
         coord._pace_agy_launch(agy_a2, req)
-        assert round(sum(waits), 3) == 2.5
+        assert round(sum(waits), 3) == 6.0
     finally:
         coord.shutdown(wait=True, timeout=1.0)

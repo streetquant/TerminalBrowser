@@ -181,7 +181,10 @@ class RecoveryCoordinator:
         allow_auth_scope_rebind: bool = True,
         readiness_failure_grace: float = 0.0,
         perplexity_stagger_seconds: float = 8.0,
-        agy_stagger_seconds: float = 2.5,
+        agy_stagger_seconds: float = 6.0,
+        agy_login_retry_delay_seconds: float = 18.0,
+        agy_login_max_retries: int = 1,
+        agy_profiles_root: Path | None = None,
     ) -> None:
         if max_workers is None:
             max_workers = os.environ.get(
@@ -227,6 +230,11 @@ class RecoveryCoordinator:
         self.agy_stagger_seconds = float(agy_stagger_seconds)
         self._agy_launch_lock = threading.Lock()
         self._last_agy_launch_by_slot: dict[str, float] = {}
+        if not math.isfinite(agy_login_retry_delay_seconds) or agy_login_retry_delay_seconds < 0:
+            raise ValueError("invalid agy login retry delay")
+        self.agy_login_retry_delay_seconds = float(agy_login_retry_delay_seconds)
+        self.agy_login_max_retries = max(0, int(agy_login_max_retries))
+        self.agy_profiles_root = agy_profiles_root
         self.owner_id = self._new_owner_id()
         self.max_workers = max_workers
         self._lock = threading.RLock()
@@ -1797,6 +1805,12 @@ class RecoveryCoordinator:
         ready_pid = self._await_ready(record, worker_store, request)
         if ready_pid is None:
             raise TmuxError("recovery target did not become ready")
+        ready_pid = self._verify_or_retry_agy_login(
+            record,
+            request,
+            worker_store,
+            ready_pid,
+        )
         return ready_pid, True, None
 
     def _probe_ready(self, record) -> int | None:
@@ -1902,6 +1916,140 @@ class RecoveryCoordinator:
                 remaining = min(0.5, self.agy_stagger_seconds - (now - last))
                 if request.cancelled.wait(max(0.0, remaining)):
                     self._raise_if_cancelled(request)
+
+    def _agy_slot_has_oauth_token(self, record) -> bool:
+        slot = self._agy_recovery_slot(record)
+        if slot is None or slot == "agy-tab":
+            return False
+        if slot.startswith("agy-"):
+            slot_name = slot.removeprefix("agy-")
+            root = (
+                self.agy_profiles_root
+                if self.agy_profiles_root is not None
+                else Path.home() / ".local" / "share" / "caam" / "profiles" / "agy"
+            )
+            cli_dir = root / slot_name / "home" / ".gemini" / "antigravity-cli"
+        else:
+            cli_dir = (
+                self.agy_profiles_root / ".gemini" / "antigravity-cli"
+                if self.agy_profiles_root is not None
+                else Path.home() / ".gemini" / "antigravity-cli"
+            )
+        for filename in ("antigravity-oauth-token", "antigravity-oauth-token-unified"):
+            candidate = cli_dir / filename
+            try:
+                if candidate.is_file() and not candidate.is_symlink() and candidate.stat().st_size > 0:
+                    return True
+            except OSError:
+                continue
+        return False
+
+    def _capture_pane_text(self, record) -> str | None:
+        capture = getattr(self.backend, "capture_pane_text", None)
+        if callable(capture):
+            try:
+                text = capture(record)
+                return str(text) if text is not None else None
+            except (OSError, TmuxError):
+                return None
+        run = getattr(self.backend, "_run", None)
+        tmux_name = str(getattr(record, "tmux_name", "") or "").strip()
+        if callable(run) and tmux_name:
+            try:
+                result = run(
+                    ["capture-pane", "-p", "-t", tmux_name],
+                    check=False,
+                    timeout=2.0,
+                )
+                if getattr(result, "returncode", 1) == 0:
+                    return str(getattr(result, "stdout", "") or "")
+            except (OSError, TmuxError, TypeError):
+                return None
+        return None
+
+    @staticmethod
+    def _pane_stuck_on_agy_login(text: str) -> bool:
+        if "Continue with Google" not in text:
+            return False
+        return (
+            "Select login method" in text
+            or "You are not logged into Antigravity" in text
+            or "Use enterprise SSO" in text
+        )
+
+    @staticmethod
+    def _pane_shows_agy_ready(text: str) -> bool:
+        if RecoveryCoordinator._pane_stuck_on_agy_login(text):
+            return False
+        return (
+            "? for shortcuts" in text
+            or "auto ·" in text
+            or "Welcome to the Antigravity CLI" in text
+            or "esc to cancel" in text
+        )
+
+    def _verify_or_retry_agy_login(
+        self,
+        record,
+        request: _Request,
+        worker_store,
+        ready_pid: int,
+    ) -> int:
+        if (
+            self.agy_login_max_retries <= 0
+            or self.agy_login_retry_delay_seconds <= 0
+            or not self._agy_slot_has_oauth_token(record)
+        ):
+            return ready_pid
+        if not (
+            callable(getattr(self.backend, "capture_pane_text", None))
+            or callable(getattr(self.backend, "_run", None))
+        ):
+            return ready_pid
+        retries_done = 0
+        while retries_done < self.agy_login_max_retries:
+            deadline = self.clock() + self.agy_login_retry_delay_seconds
+            stuck = False
+            while True:
+                self._raise_if_cancelled(request)
+                self._renew_claim(worker_store, record, request)
+                text = self._capture_pane_text(record)
+                if text:
+                    if self._pane_shows_agy_ready(text):
+                        return ready_pid
+                    if self._pane_stuck_on_agy_login(text):
+                        stuck = True
+                        break
+                now = self.clock()
+                if now >= deadline:
+                    return ready_pid
+                step = min(2.0, max(self.poll_interval, deadline - now))
+                if request.cancelled.wait(max(0.0, step)):
+                    self._raise_if_cancelled(request)
+            if not stuck:
+                return ready_pid
+            kill = getattr(self.backend, "kill_session", None)
+            if not callable(kill):
+                return ready_pid
+            retries_done += 1
+            self._pace_agy_launch(record, request)
+            try:
+                kill(record)
+            except (OSError, TmuxError):
+                return ready_pid
+            create_at_grid = getattr(self.backend, "create_or_resume_at_grid", None)
+            if request.initial_grid is not None and callable(create_at_grid):
+                columns, rows = request.initial_grid
+                create_at_grid(record, columns=columns, rows=rows)
+            else:
+                create = getattr(self.backend, "create_or_resume", None)
+                if not callable(create):
+                    return ready_pid
+                create(record)
+            new_pid = self._await_ready(record, worker_store, request)
+            if new_pid is not None:
+                ready_pid = new_pid
+        return ready_pid
 
     @staticmethod
     def _is_codex_recovery(record) -> bool:

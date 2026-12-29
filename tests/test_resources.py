@@ -1092,3 +1092,133 @@ def test_perplexity_recovery_metadata_live_lock_argv_and_non_interactive(tmp_pat
 
     assert recovery_command_specificity(f"{pplx_bin} computer --resume {switched_task_id}") == 3
     assert recovery_command_specificity(f"{pplx_bin} computer") == 1
+
+
+def test_agy_live_model_orchestrator_and_conversation_drift(tmp_path, monkeypatch):
+    old_conv = "11111111-1111-4111-8111-111111111111"
+    log_conv = "22222222-2222-4222-8222-222222222222"
+    pres_conv = "33333333-3333-4333-8333-333333333333"
+    db_conv = "44444444-4444-4444-8444-444444444444"
+    sub_conv = "55555555-5555-4555-8555-555555555555"
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    launcher = bin_dir / "agy-vikramstirner"
+    launcher.write_text("#!/bin/sh\n")
+    launcher.chmod(0o700)
+
+    proc = tmp_path / "proc"
+    app_data = tmp_path / "antigravity-cli"
+    (app_data / "presence").mkdir(parents=True)
+    (app_data / "log").mkdir(parents=True)
+    conv_dir = tmp_path / "conversations"
+    conv_dir.mkdir()
+
+    log_file = app_data / "log" / "cli-20261229_010049.log"
+    log_file.write_text(
+        'I1229 01:01:10.483 409 model_config_manager.go:507] Propagating selected model override to backend: label="Gemini Neon (High)"\n'
+        f"I1229 01:02:00.000 409 conversation_manager.go:2297] Streaming conversation {log_conv}\n"
+        'I1229 01:06:14.551 3883 model_config_manager.go:507] Propagating selected model override to backend: label="Orchestrator (Neon)"\n',
+        encoding="utf-8",
+    )
+
+    agy_fd = proc / "400" / "fd"
+    agy_fd.mkdir(parents=True)
+    (agy_fd / "1").symlink_to(log_file)
+    (proc / "400" / "environ").write_bytes(
+        f"AGY_ACCOUNT_SLOT=vikramstirner\0ANTIGRAVITY_APP_DATA_DIR={app_data}\0".encode()
+    )
+
+    monkeypatch.setattr(resources_module, "_PROC", str(proc))
+    monkeypatch.setattr(resources_module, "_LOCAL_BIN_DIR", bin_dir)
+    monkeypatch.setattr(resources_module, "_process_cwd", lambda _: "/cyber-a/prompts")
+    monkeypatch.setattr(
+        resources_module,
+        "_parse_stat",
+        lambda p: {"tty_nr": 9, "pgrp": p, "tpgid": p, "starttime": 77, "ppid": 100},
+    )
+    monkeypatch.setattr(resources_module, "process_tree", lambda _: [100, 400])
+
+    # 1. Runtime /model switch to Orchestrator (Neon) + switched conv in cli-*.log overrides startup argv.
+    monkeypatch.setattr(
+        resources_module,
+        "_process_argv",
+        lambda p: ("/bin/bash",)
+        if p == 100
+        else (
+            "/home/arch/.local/libexec/agy-native-original",
+            "--model",
+            "Gemini Neon (High)",
+            "--mode",
+            "auto",
+            "--effort",
+            "xhigh",
+            f"--conversation={old_conv}",
+        ),
+    )
+    assert resources_module.observe_recovery_metadata(100) == (
+        True,
+        f"{launcher} --model 'Orchestrator (Neon)' --mode auto --effort xhigh --conversation={log_conv}",
+        "/cyber-a/prompts",
+    )
+
+    # 2. Live presence lock takes precedence over cli-*.log and argv.
+    lock = app_data / "presence" / f"{pres_conv}.lock"
+    lock.write_text("")
+    (agy_fd / "70").symlink_to(lock)
+    assert resources_module.observe_recovery_metadata(100) == (
+        True,
+        f"{launcher} --model 'Orchestrator (Neon)' --mode auto --effort xhigh --conversation={pres_conv}",
+        "/cyber-a/prompts",
+    )
+
+    # 3. Direct Orchestrator (Neon) in argv is preserved even without cli-*.log.
+    (agy_fd / "1").unlink()
+    (agy_fd / "70").unlink()
+    db_file = conv_dir / f"{db_conv}.db"
+    db_file.write_text("")
+    (agy_fd / "80").symlink_to(db_file)
+    monkeypatch.setattr(
+        resources_module,
+        "_process_argv",
+        lambda p: ("/bin/bash",)
+        if p == 100
+        else (
+            "/home/arch/.local/libexec/agy-native-original",
+            "--model",
+            "Orchestrator (Neon)",
+            f"--conversation={old_conv}",
+        ),
+    )
+    # Single open conversations/<uuid>.db overrides stale startup argv.
+    assert resources_module.observe_recovery_metadata(100) == (
+        True,
+        f"{launcher} --model 'Orchestrator (Neon)' --conversation={db_conv}",
+        "/cyber-a/prompts",
+    )
+
+    # Multiple open conversations/*.db (e.g. primary + subagent) falls back to argv instead of guessing.
+    sub_db = conv_dir / f"{sub_conv}.db"
+    sub_db.write_text("")
+    (agy_fd / "81").symlink_to(sub_db)
+    assert resources_module.observe_recovery_metadata(100) == (
+        True,
+        f"{launcher} --model 'Orchestrator (Neon)' --conversation={old_conv}",
+        "/cyber-a/prompts",
+    )
+
+    # 4. File OAuth token detection for AGY_CLI_FORCE_FILE_TOKEN_STORAGE injection.
+    from termdeck.tmux_backend import TmuxBackend
+
+    profiles_root = tmp_path / "profiles" / "agy"
+    cli_dir = profiles_root / "vikramstirner" / "home" / ".gemini" / "antigravity-cli"
+    cli_dir.mkdir(parents=True)
+    assert not TmuxBackend._agy_command_has_file_oauth_token(
+        f"{launcher} --conversation={old_conv}",
+        profiles_root=profiles_root,
+    )
+    (cli_dir / "antigravity-oauth-token").write_text("token-bytes")
+    assert TmuxBackend._agy_command_has_file_oauth_token(
+        f"{launcher} --conversation={old_conv}",
+        profiles_root=profiles_root,
+    )

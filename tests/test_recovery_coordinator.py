@@ -1495,6 +1495,131 @@ class RecoveryCoordinatorTests(unittest.TestCase):
                 store_a.close()
                 store_b.close()
 
+    def test_agy_default_stagger_and_spurious_login_retry(self):
+        class LoginRetryBackend(FakeBackend):
+            def __init__(self, screens):
+                super().__init__()
+                self.screens = list(screens)
+                self.kill_calls = []
+                self.pid_seq = 9500
+
+            def create_or_resume(self, record):
+                self.create_calls.append(record.id)
+                self.pid_seq += 1
+                self.live[record.id] = self.pid_seq
+
+            def kill_session(self, record):
+                self.kill_calls.append(record.id)
+                self.live.pop(record.id, None)
+
+            def capture_pane_text(self, record):
+                if len(self.screens) > 1:
+                    return self.screens.pop(0)
+                return self.screens[0]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            profiles = Path(tmp) / "profiles"
+            cli_dir = profiles / "vikramstirner" / "home" / ".gemini" / "antigravity-cli"
+            cli_dir.mkdir(parents=True)
+            (cli_dir / "antigravity-oauth-token").write_text("valid-token")
+
+            # Default stagger is 6.0s per slot.
+            default_coord = RecoveryCoordinator(FakeBackend(), None)
+            try:
+                self.assertEqual(default_coord.agy_stagger_seconds, 6.0)
+            finally:
+                default_coord.shutdown(wait=True)
+
+            store = SessionStore(Path(tmp) / "sessions.sqlite3", provision_auth_scopes=False)
+            # 1. With valid on-disk token + spurious login screen, coordinator retries once.
+            backend = LoginRetryBackend([
+                "Select login method:\n> 1. Continue with Google\n2. Use enterprise SSO",
+                "esc to cancel   auto · Orchestrator · Gemini Neon · xhigh",
+            ])
+            coord = RecoveryCoordinator(
+                backend,
+                None,
+                poll_interval=0.005,
+                agy_stagger_seconds=0.0,
+                agy_login_retry_delay_seconds=0.2,
+                agy_login_max_retries=1,
+                agy_profiles_root=profiles,
+            )
+            try:
+                rec = self._store_record(
+                    store,
+                    name="agy-retry",
+                    recovery_command="/home/arch/.local/bin/agy-vikramstirner --model 'Orchestrator (Neon)' --conversation=dbe68dc1-9b01-40c5-956b-43c7b6e990af",
+                )
+                done = threading.Event()
+                results = []
+                coord.submit(rec, on_ready=lambda r: (results.append(r), done.set()), on_failed=lambda r: (results.append(r), done.set()))
+                self.assertTrue(done.wait(3))
+                self.assertTrue(results[0].ready)
+                self.assertEqual(len(backend.create_calls), 2)
+                self.assertEqual(backend.kill_calls, [rec.id])
+            finally:
+                coord.shutdown(wait=True)
+
+            # 2. Without on-disk OAuth token, coordinator does NOT retry.
+            backend_no_tok = LoginRetryBackend([
+                "Select login method:\n> 1. Continue with Google",
+            ])
+            coord_no_tok = RecoveryCoordinator(
+                backend_no_tok,
+                None,
+                poll_interval=0.005,
+                agy_stagger_seconds=0.0,
+                agy_login_retry_delay_seconds=0.2,
+                agy_login_max_retries=1,
+                agy_profiles_root=profiles,
+            )
+            try:
+                rec = self._store_record(
+                    store,
+                    name="agy-notok",
+                    recovery_command="/home/arch/.local/bin/agy-unauthed --conversation=dbe68dc1-9b01-40c5-956b-43c7b6e990af",
+                )
+                done = threading.Event()
+                results = []
+                coord_no_tok.submit(rec, on_ready=lambda r: (results.append(r), done.set()), on_failed=lambda r: (results.append(r), done.set()))
+                self.assertTrue(done.wait(3))
+                self.assertTrue(results[0].ready)
+                self.assertEqual(len(backend_no_tok.create_calls), 1)
+                self.assertEqual(backend_no_tok.kill_calls, [])
+            finally:
+                coord_no_tok.shutdown(wait=True)
+
+            # 3. Normal ready AGY screen returns immediately without retry.
+            backend_ok = LoginRetryBackend([
+                "? for shortcuts   auto · Orchestrator · Gemini Neon · xhigh",
+            ])
+            coord_ok = RecoveryCoordinator(
+                backend_ok,
+                None,
+                poll_interval=0.005,
+                agy_stagger_seconds=0.0,
+                agy_login_retry_delay_seconds=0.2,
+                agy_login_max_retries=1,
+                agy_profiles_root=profiles,
+            )
+            try:
+                rec = self._store_record(
+                    store,
+                    name="agy-ok",
+                    recovery_command="/home/arch/.local/bin/agy-vikramstirner --model 'Orchestrator (Neon)'",
+                )
+                done = threading.Event()
+                results = []
+                coord_ok.submit(rec, on_ready=lambda r: (results.append(r), done.set()), on_failed=lambda r: (results.append(r), done.set()))
+                self.assertTrue(done.wait(3))
+                self.assertTrue(results[0].ready)
+                self.assertEqual(len(backend_ok.create_calls), 1)
+                self.assertEqual(backend_ok.kill_calls, [])
+            finally:
+                coord_ok.shutdown(wait=True)
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

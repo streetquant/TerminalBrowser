@@ -69,6 +69,15 @@ _OPEN_CODE_MODEL_RE = re.compile(r"^(?:opencode|opencode-go)/[A-Za-z0-9._:+-]+$"
 _OPENCODE2_SESSION_RE = re.compile(r"^ses_[A-Za-z0-9]{8,64}$")
 _AGY_SLOT_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
 _AGY_MODEL_RE = re.compile(r"^[A-Za-z0-9 .()_:/-]{1,80}$")
+_AGY_ALLOWED_MODES = frozenset({"accept-edits", "auto", "plan"})
+_AGY_ALLOWED_EFFORTS = frozenset({"none", "low", "medium", "high", "xhigh", "max"})
+_AGY_LOG_TAIL_BYTES = 262144
+_AGY_LOG_MODEL_RE = re.compile(
+    r'Propagating selected model override to backend:\s*label="([^"\r\n]{1,80})"'
+)
+_AGY_LOG_CONV_RE = re.compile(
+    r"(?:Streaming conversation|Resuming conversation|Forwarding user message to conversation|Starting conversation update stream for)\s+([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})"
+)
 _CODEX_LOCAL_ROOT = "/warp/projects/softwares/codex-local"
 _LOCAL_BIN_DIR = Path("/home/arch/.local/bin")
 _OPENCODE2_BIN = _LOCAL_BIN_DIR / "opencode2"
@@ -1202,6 +1211,38 @@ def _extract_agy_flags(args: Sequence[str]) -> tuple[str | None, str | None]:
     return conv_id, model
 
 
+def _extract_agy_extra_flags(args: Sequence[str]) -> tuple[str | None, str | None]:
+    mode: str | None = None
+    effort: str | None = None
+    index = 0
+    while index < len(args):
+        tok = str(args[index])
+        if tok == "--":
+            break
+        if tok == "--mode" and index + 1 < len(args):
+            cand = str(args[index + 1]).strip()
+            if cand in _AGY_ALLOWED_MODES:
+                mode = cand
+            index += 2
+            continue
+        if tok.startswith("--mode="):
+            cand = tok.partition("=")[2].strip()
+            if cand in _AGY_ALLOWED_MODES:
+                mode = cand
+        elif tok == "--effort" and index + 1 < len(args):
+            cand = str(args[index + 1]).strip()
+            if cand in _AGY_ALLOWED_EFFORTS:
+                effort = cand
+            index += 2
+            continue
+        elif tok.startswith("--effort="):
+            cand = tok.partition("=")[2].strip()
+            if cand in _AGY_ALLOWED_EFFORTS:
+                effort = cand
+        index += 1
+    return mode, effort
+
+
 def _agy_presence_conversation_id(pid: int, app_data_dir: str | None) -> str | None:
     try:
         fd_names = os.listdir(f"{_PROC}/{pid}/fd")
@@ -1228,6 +1269,77 @@ def _agy_presence_conversation_id(pid: int, app_data_dir: str | None) -> str | N
     return next(iter(found)) if len(found) == 1 else None
 
 
+def _agy_open_conversation_db_id(pid: int) -> str | None:
+    try:
+        fd_names = os.listdir(f"{_PROC}/{pid}/fd")
+    except (FileNotFoundError, ProcessLookupError, PermissionError, OSError):
+        return None
+    found: set[str] = set()
+    for fd_name in fd_names:
+        try:
+            target = Path(os.readlink(f"{_PROC}/{pid}/fd/{fd_name}"))
+        except (FileNotFoundError, ProcessLookupError, PermissionError, OSError):
+            continue
+        if target.suffix != ".db" or target.parent.name != "conversations":
+            continue
+        cid = _canonical_codex_session_id(target.stem)
+        if cid is not None and target.stem == cid:
+            found.add(cid)
+    return next(iter(found)) if len(found) == 1 else None
+
+
+def _agy_log_runtime_state(
+    pid: int,
+    app_data_dir: str | None,
+) -> tuple[str | None, str | None]:
+    expected_dir = (
+        os.path.normpath(str(Path(app_data_dir) / "log"))
+        if app_data_dir and Path(app_data_dir).is_absolute()
+        else None
+    )
+    log_path: Path | None = None
+    for fd_name in ("1", "2"):
+        try:
+            target = Path(os.readlink(f"{_PROC}/{pid}/fd/{fd_name}"))
+        except (FileNotFoundError, ProcessLookupError, PermissionError, OSError):
+            continue
+        if (
+            target.parent.name != "log"
+            or not target.name.startswith("cli-")
+            or target.suffix != ".log"
+        ):
+            continue
+        if expected_dir is not None and os.path.normpath(str(target.parent)) != expected_dir:
+            continue
+        log_path = target
+        break
+    if log_path is None:
+        return None, None
+    try:
+        st = log_path.stat()
+        if not stat.S_ISREG(st.st_mode) or st.st_size <= 0:
+            return None, None
+        start_offset = max(0, st.st_size - _AGY_LOG_TAIL_BYTES)
+        with log_path.open("rb") as handle:
+            if start_offset > 0:
+                handle.seek(start_offset)
+            chunk = handle.read(_AGY_LOG_TAIL_BYTES)
+    except OSError:
+        return None, None
+    text = chunk.decode("utf-8", errors="replace")
+    log_model: str | None = None
+    for match in _AGY_LOG_MODEL_RE.finditer(text):
+        cand_m = match.group(1).strip()
+        if _AGY_MODEL_RE.fullmatch(cand_m):
+            log_model = cand_m
+    log_conv: str | None = None
+    for match in _AGY_LOG_CONV_RE.finditer(text):
+        cand_c = _canonical_codex_session_id(match.group(1).strip())
+        if cand_c is not None:
+            log_conv = cand_c
+    return log_conv, log_model
+
+
 def _agy_recovery_metadata(
     pid: int,
     argv: Sequence[str],
@@ -1247,9 +1359,18 @@ def _agy_recovery_metadata(
     if not cwd:
         return None
     env = _process_environment(pid) or {}
-    conv_id, model = _extract_agy_flags(argv[1:])
-    if conv_id is None:
-        conv_id = _agy_presence_conversation_id(pid, env.get("ANTIGRAVITY_APP_DATA_DIR"))
+    app_data_dir = env.get("ANTIGRAVITY_APP_DATA_DIR")
+    argv_conv_id, argv_model = _extract_agy_flags(argv[1:])
+    mode, effort = _extract_agy_extra_flags(argv[1:])
+    log_conv_id, log_model = _agy_log_runtime_state(pid, app_data_dir)
+    # Prefer authoritative live conversation identity over startup argv so
+    # /resume and /new switches inside an AGY tab are never lost on recovery.
+    conv_id = (
+        _agy_presence_conversation_id(pid, app_data_dir)
+        or log_conv_id
+        or _agy_open_conversation_db_id(pid)
+        or argv_conv_id
+    )
     slot = (env.get("AGY_ACCOUNT_SLOT") or "").strip()
     launcher: Path | None = None
     if slot and _AGY_SLOT_RE.fullmatch(slot):
@@ -1262,21 +1383,16 @@ def _agy_recovery_metadata(
             launcher = cand
     if launcher is None:
         return None
-    # Check whether the parent caam launcher explicitly passed --model.
-    explicit_model: str | None = None
-    if model and model != "Orchestrator (Neon)":
-        explicit_model = model
-    elif model == "Orchestrator (Neon)" and stat_info:
-        ppid = int(stat_info.get("ppid", -1))
-        if ppid in tree_pids:
-            pargv = _process_argv(ppid) or ()
-            if "--" in pargv:
-                _, pmodel = _extract_agy_flags(pargv[pargv.index("--") + 1 :])
-                if pmodel:
-                    explicit_model = pmodel
+    # Prefer the latest runtime model selected via /model in cli-*.log,
+    # falling back to startup argv without stripping Orchestrator (Neon).
+    active_model = log_model or argv_model
     parts = [str(launcher)]
-    if explicit_model:
-        parts.extend(["--model", explicit_model])
+    if active_model:
+        parts.extend(["--model", active_model])
+    if mode:
+        parts.extend(["--mode", mode])
+    if effort:
+        parts.extend(["--effort", effort])
     if conv_id:
         parts.append(f"--conversation={conv_id}")
     return shlex.join(parts), cwd
