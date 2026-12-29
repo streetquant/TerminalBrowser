@@ -4,30 +4,31 @@ use crate::terminal_http::{
     InputDecision, InputOutcome, MAX_CAPTURE_HISTORY_LINES, MAX_TERMINAL_INPUT_BYTES,
     TerminalControlView, TerminalError, TerminalService,
 };
-use axum::extract::ws::{Message, WebSocket};
-use futures_util::{FutureExt, SinkExt, StreamExt};
+use asupersync::Cx;
+use asupersync::bytes::Bytes;
+use asupersync::channel::{mpsc, oneshot};
+use asupersync::io::ext::AsyncBufReadExt;
+use asupersync::io::{AsyncWriteExt, BufReader};
+use asupersync::net::TcpStream;
+use asupersync::process::{Child, ChildStdin, ChildStdout, Stdio};
+use asupersync::runtime::{JoinHandle, RuntimeHandle, spawn_blocking};
+use asupersync::time::{MissedTickBehavior, interval, sleep, sleep_until, timeout, wall_now};
+use asupersync::types::Time;
+use asupersync::web::websocket::{CloseReason, Message, ServerWebSocket};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::error::Error;
 use std::fmt;
+use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::pin::{Pin, pin};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::task::Poll;
+use std::time::{Duration, Instant};
 use termdeck_web_auth::SessionContext;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin, ChildStdout};
-use tokio::sync::{mpsc, oneshot};
-use tokio::time::{MissedTickBehavior, interval, timeout};
 
 const HELLO_TIMEOUT: Duration = Duration::from_secs(20);
-
-async fn pipe_sink_alive(root: PathBuf, journal_id: String) -> bool {
-    tokio::task::spawn_blocking(move || primary_pipe_sink_alive(&root, &journal_id))
-        .await
-        .unwrap_or(false)
-}
 const WEBSOCKET_SEND_TIMEOUT: Duration = Duration::from_secs(15);
 const REVOKED_CLOSE_TIMEOUT: Duration = Duration::from_millis(250);
 const MAX_CLIENT_TEXT_BYTES: usize = 4 * 1024;
@@ -49,6 +50,33 @@ const CONTROL_REQUEST_CAPACITY: usize = 64;
 const MAX_PENDING_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
 // Output already queued behind a send is coalesced into one browser frame.
 const MAX_OUTPUT_FRAME_BYTES: usize = 256 * 1024;
+// Preallocated reusable output batch buffer capacity to avoid per-frame allocs.
+const OUTPUT_BUFFER_INITIAL_CAPACITY: usize = 64 * 1024;
+// Leading-edge immediate / trailing-edge 16ms (60 Hz) burst pacing (adapted from
+// t3code OutputProtocol): idle interactive echoes flush with 0ms latency regardless
+// of size, while subsequent burst chunks within 16ms coalesce into 64 KiB frames
+// (improving permessage-deflate compression and cutting browser renders 10-50x).
+// DEC ?2026h synchronized frames hold up to 16ms waiting for ?2026l.
+const BURST_FLUSH_THRESHOLD_BYTES: usize = 64 * 1024;
+const OUTPUT_COALESCE_WINDOW: Duration = Duration::from_millis(16);
+const SYNC_OUTPUT_MAX_HOLD: Duration = Duration::from_millis(16);
+const SYNC_OUTPUT_START: &[u8] = b"\x1b[?2026h";
+const SYNC_OUTPUT_END: &[u8] = b"\x1b[?2026l";
+// Client-paced output flow-control window (adapted from t3code OutputProtocol):
+// caps unacknowledged in-flight output bytes so heavy 60 Hz TUI floods cannot
+// saturate xterm.js or delay input ACKs / keystroke echoes. When a burst exceeds
+// FLOW_OVERFLOW_COLLAPSE_BYTES while the window is closed, intermediate frames
+// collapse into one atomic visible repaint (alternate screen) or resync.
+const FLOW_INITIAL_WINDOW_BYTES: usize = 32 * 1024;
+const FLOW_MIN_WINDOW_BYTES: usize = 16 * 1024;
+const FLOW_MAX_WINDOW_BYTES: usize = 96 * 1024;
+const FLOW_ALT_COLLAPSE_BYTES: usize = 32 * 1024;
+const FLOW_NORMAL_COLLAPSE_BYTES: usize = 512 * 1024;
+const FLOW_TARGET_ACK_MS: u128 = 28;
+const FLOW_STALL_TIMEOUT: Duration = Duration::from_secs(1);
+const INPUT_CONTROL_SPAWN_TIMEOUT: Duration = Duration::from_millis(2_500);
+const MAX_INPUT_CONTROL_SPAWN_ATTEMPTS: u8 = 2;
+const INTERACTIVE_ECHO_BOOST: Duration = Duration::from_millis(80);
 // Non-output notifications are charged against the same byte bound.
 const NOTIFICATION_COST_BYTES: usize = 64;
 // One control line may carry a short, fixed tmux command list.
@@ -77,7 +105,390 @@ const SESSION_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 const CONTROL_MODE_ARGUMENT: &str = "-C";
 const CONTROL_FLAGS_VIEWER: &str = "active-pane,ignore-size,no-detach-on-destroy";
 const CONTROL_FLAGS_WRITER: &str = "active-pane,!ignore-size,no-detach-on-destroy";
+const CONTROL_FLAGS_INPUT: &str = "ignore-size,no-detach-on-destroy,no-output";
 const PANE_STATE_FORMAT: &str = "#{pane_id}\t#{pane_pid}\t#{pane_width}\t#{pane_height}\t#{alternate_on}\t#{pane_dead}\t#{cursor_x}\t#{cursor_y}\t#{cursor_flag}\t#{keypad_cursor_flag}\t#{wrap_flag}\t#{insert_flag}\t#{origin_flag}\t#{mouse_standard_flag}\t#{mouse_button_flag}\t#{mouse_all_flag}\t#{mouse_sgr_flag}\t#{bracket_paste_flag}\t#{history_size}";
+
+async fn pipe_sink_alive(root: PathBuf, journal_id: String) -> bool {
+    spawn_blocking(move || primary_pipe_sink_alive(&root, &journal_id)).await
+}
+
+async fn try_recv_ready(
+    cx: &Cx,
+    socket: &mut ServerWebSocket<TcpStream>,
+) -> Option<Result<Option<Message>, ()>> {
+    let mut fut = pin!(socket.recv(cx));
+    std::future::poll_fn(|task_cx| match fut.as_mut().poll(task_cx) {
+        Poll::Ready(result) => Poll::Ready(Some(result.map_err(|_| ()))),
+        Poll::Pending => Poll::Ready(None),
+    })
+    .await
+}
+
+enum Select2<A, B> {
+    First(A),
+    Second(B),
+}
+
+async fn select2_biased<A, B>(a: A, b: B) -> Select2<A::Output, B::Output>
+where
+    A: Future,
+    B: Future,
+{
+    let mut a = pin!(a);
+    let mut b = pin!(b);
+    std::future::poll_fn(|cx| {
+        if let Poll::Ready(v) = a.as_mut().poll(cx) {
+            return Poll::Ready(Select2::First(v));
+        }
+        if let Poll::Ready(v) = b.as_mut().poll(cx) {
+            return Poll::Ready(Select2::Second(v));
+        }
+        Poll::Pending
+    })
+    .await
+}
+
+enum Select3<A, B, C> {
+    First(A),
+    Second(B),
+    Third(C),
+}
+
+async fn select3_biased<A, B, C>(a: A, b: B, c: C) -> Select3<A::Output, B::Output, C::Output>
+where
+    A: Future,
+    B: Future,
+    C: Future,
+{
+    let mut a = pin!(a);
+    let mut b = pin!(b);
+    let mut c = pin!(c);
+    std::future::poll_fn(|cx| {
+        if let Poll::Ready(v) = a.as_mut().poll(cx) {
+            return Poll::Ready(Select3::First(v));
+        }
+        if let Poll::Ready(v) = b.as_mut().poll(cx) {
+            return Poll::Ready(Select3::Second(v));
+        }
+        if let Poll::Ready(v) = c.as_mut().poll(cx) {
+            return Poll::Ready(Select3::Third(v));
+        }
+        Poll::Pending
+    })
+    .await
+}
+
+enum Select6<A, B, C, D, E, F> {
+    First(A),
+    Second(B),
+    Third(C),
+    Fourth(D),
+    Fifth(E),
+    Sixth(F),
+}
+
+async fn select6_biased<A, B, C, D, E, F>(
+    a: A,
+    b: B,
+    c: C,
+    d: D,
+    e: E,
+    f: F,
+) -> Select6<A::Output, B::Output, C::Output, D::Output, E::Output, F::Output>
+where
+    A: Future,
+    B: Future,
+    C: Future,
+    D: Future,
+    E: Future,
+    F: Future,
+{
+    let mut a = pin!(a);
+    let mut b = pin!(b);
+    let mut c = pin!(c);
+    let mut d = pin!(d);
+    let mut e = pin!(e);
+    let mut f = pin!(f);
+    std::future::poll_fn(|cx| {
+        if let Poll::Ready(v) = a.as_mut().poll(cx) {
+            return Poll::Ready(Select6::First(v));
+        }
+        if let Poll::Ready(v) = b.as_mut().poll(cx) {
+            return Poll::Ready(Select6::Second(v));
+        }
+        if let Poll::Ready(v) = c.as_mut().poll(cx) {
+            return Poll::Ready(Select6::Third(v));
+        }
+        if let Poll::Ready(v) = d.as_mut().poll(cx) {
+            return Poll::Ready(Select6::Fourth(v));
+        }
+        if let Poll::Ready(v) = e.as_mut().poll(cx) {
+            return Poll::Ready(Select6::Fifth(v));
+        }
+        if let Poll::Ready(v) = f.as_mut().poll(cx) {
+            return Poll::Ready(Select6::Sixth(v));
+        }
+        Poll::Pending
+    })
+    .await
+}
+
+async fn join2<A, B>(a: A, b: B) -> (A::Output, B::Output)
+where
+    A: Future,
+    B: Future,
+{
+    let mut a = pin!(a);
+    let mut b = pin!(b);
+    let mut out_a = None;
+    let mut out_b = None;
+    std::future::poll_fn(|cx| {
+        if out_a.is_none()
+            && let Poll::Ready(v) = a.as_mut().poll(cx)
+        {
+            out_a = Some(v);
+        }
+        if out_b.is_none()
+            && let Poll::Ready(v) = b.as_mut().poll(cx)
+        {
+            out_b = Some(v);
+        }
+        if out_a.is_some() && out_b.is_some() {
+            if let (Some(va), Some(vb)) = (out_a.take(), out_b.take()) {
+                return Poll::Ready((va, vb));
+            }
+        }
+        Poll::Pending
+    })
+    .await
+}
+
+async fn try_join2<A, B, T1, T2, E>(a: A, b: B) -> Result<(T1, T2), E>
+where
+    A: Future<Output = Result<T1, E>>,
+    B: Future<Output = Result<T2, E>>,
+{
+    let mut a = pin!(a);
+    let mut b = pin!(b);
+    let mut out_a = None;
+    let mut out_b = None;
+    std::future::poll_fn(|cx| {
+        if out_a.is_none() {
+            match a.as_mut().poll(cx) {
+                Poll::Ready(Ok(v)) => out_a = Some(v),
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Pending => {}
+            }
+        }
+        if out_b.is_none() {
+            match b.as_mut().poll(cx) {
+                Poll::Ready(Ok(v)) => out_b = Some(v),
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Pending => {}
+            }
+        }
+        if out_a.is_some() && out_b.is_some() {
+            if let (Some(va), Some(vb)) = (out_a.take(), out_b.take()) {
+                return Poll::Ready(Ok((va, vb)));
+            }
+        }
+        Poll::Pending
+    })
+    .await
+}
+
+/// Tracks DEC private mode 2026 (`\x1b[?2026h` .. `\x1b[?2026l`) synchronized
+/// output framing and alternate-screen mode (`?1049h/l`, `?1047h/l`, `?47h/l`)
+/// across arbitrary `%output` chunk boundaries.
+#[derive(Clone, Copy, Debug, Default)]
+struct SyncOutputTracker {
+    in_sync: bool,
+    in_alt_screen: bool,
+    tail: [u8; 7],
+    tail_len: usize,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct SyncObservation {
+    in_sync: bool,
+    ended_sync: bool,
+}
+
+impl SyncOutputTracker {
+    fn reset_sync(&mut self) {
+        self.in_sync = false;
+        self.tail_len = 0;
+    }
+
+    fn set_alt_screen(&mut self, alt: bool) {
+        self.in_alt_screen = alt;
+    }
+
+    fn in_alt_screen(&self) -> bool {
+        self.in_alt_screen
+    }
+
+    fn apply_dec_private(
+        window: &[u8],
+        in_sync: &mut bool,
+        ended_sync: &mut bool,
+        in_alt_screen: &mut bool,
+    ) -> usize {
+        if window.len() >= 8 {
+            match &window[..8] {
+                SYNC_OUTPUT_START => {
+                    *in_sync = true;
+                    return 8;
+                }
+                SYNC_OUTPUT_END => {
+                    *in_sync = false;
+                    *ended_sync = true;
+                    return 8;
+                }
+                b"\x1b[?1049h" | b"\x1b[?1047h" => {
+                    *in_alt_screen = true;
+                    return 8;
+                }
+                b"\x1b[?1049l" | b"\x1b[?1047l" => {
+                    *in_alt_screen = false;
+                    return 8;
+                }
+                _ => {}
+            }
+        }
+        if window.len() >= 6 {
+            match &window[..6] {
+                b"\x1b[?47h" => {
+                    *in_alt_screen = true;
+                    return 6;
+                }
+                b"\x1b[?47l" => {
+                    *in_alt_screen = false;
+                    return 6;
+                }
+                _ => {}
+            }
+        }
+        0
+    }
+
+    fn observe(&mut self, bytes: &[u8]) -> SyncObservation {
+        let mut ended_sync = false;
+        if bytes.is_empty() {
+            return SyncObservation {
+                in_sync: self.in_sync,
+                ended_sync,
+            };
+        }
+        // Check boundary-spanning match starting strictly inside carried tail
+        // and crossing into `bytes` (avoids double-counting interior sequences).
+        let prefix_len = bytes.len().min(self.tail.len());
+        if self.tail_len > 0 {
+            let mut bridge = [0_u8; 14];
+            let total = self.tail_len + prefix_len;
+            bridge[..self.tail_len].copy_from_slice(&self.tail[..self.tail_len]);
+            bridge[self.tail_len..total].copy_from_slice(&bytes[..prefix_len]);
+            let mut idx = 0;
+            while idx < self.tail_len {
+                if bridge[idx] == 0x1b
+                    && idx + 2 < total
+                    && bridge[idx + 1] == b'['
+                    && bridge[idx + 2] == b'?'
+                {
+                    let matched = Self::apply_dec_private(
+                        &bridge[idx..total],
+                        &mut self.in_sync,
+                        &mut ended_sync,
+                        &mut self.in_alt_screen,
+                    );
+                    if matched > 0 && idx + matched > self.tail_len {
+                        idx += matched;
+                        continue;
+                    }
+                }
+                idx += 1;
+            }
+        }
+        // Scan interior of `bytes` directly without extra allocation.
+        if bytes.len() >= 6 {
+            let mut idx = 0;
+            while idx + 6 <= bytes.len() {
+                if bytes[idx] == 0x1b && bytes[idx + 1] == b'[' && bytes[idx + 2] == b'?' {
+                    let matched = Self::apply_dec_private(
+                        &bytes[idx..],
+                        &mut self.in_sync,
+                        &mut ended_sync,
+                        &mut self.in_alt_screen,
+                    );
+                    if matched > 0 {
+                        idx += matched;
+                        continue;
+                    }
+                }
+                idx += 1;
+            }
+        }
+        // Retain up to 7 trailing bytes for next chunk boundary.
+        let keep = bytes.len().min(self.tail.len());
+        if bytes.len() >= self.tail.len() {
+            self.tail[..keep].copy_from_slice(&bytes[bytes.len() - keep..]);
+            self.tail_len = keep;
+        } else {
+            let combined = self.tail_len + bytes.len();
+            if combined <= self.tail.len() {
+                self.tail[self.tail_len..combined].copy_from_slice(bytes);
+                self.tail_len = combined;
+            } else {
+                let shift = combined - self.tail.len();
+                self.tail.copy_within(shift..self.tail_len, 0);
+                let kept_old = self.tail_len - shift;
+                self.tail[kept_old..kept_old + bytes.len()].copy_from_slice(bytes);
+                self.tail_len = self.tail.len();
+            }
+        }
+        SyncObservation {
+            in_sync: self.in_sync,
+            ended_sync,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum OutputPaceAction {
+    FlushNow,
+    DeferUntil(Time),
+}
+
+fn decide_output_pace(
+    now: Time,
+    buffered_bytes: usize,
+    obs: SyncObservation,
+    has_deferred_non_output: bool,
+    next_pace_time: Time,
+    existing_deadline: Option<Time>,
+) -> OutputPaceAction {
+    if buffered_bytes >= BURST_FLUSH_THRESHOLD_BYTES
+        || (!obs.in_sync && now >= next_pace_time)
+        || has_deferred_non_output
+    {
+        return OutputPaceAction::FlushNow;
+    }
+    if obs.in_sync {
+        let max_hold_nanos = u64::try_from(SYNC_OUTPUT_MAX_HOLD.as_nanos()).unwrap_or(u64::MAX);
+        let sync_cap = now.saturating_add_nanos(max_hold_nanos);
+        let deadline = match existing_deadline {
+            Some(existing) if existing > now => existing.min(sync_cap),
+            _ => sync_cap,
+        };
+        OutputPaceAction::DeferUntil(deadline)
+    } else {
+        OutputPaceAction::DeferUntil(next_pace_time)
+    }
+}
+
+fn advance_pace_time(now: Time) -> Time {
+    now.saturating_add_nanos(u64::try_from(OUTPUT_COALESCE_WINDOW.as_nanos()).unwrap_or(u64::MAX))
+}
 
 #[derive(Clone)]
 pub(crate) struct StreamPane {
@@ -111,7 +522,12 @@ impl fmt::Display for StreamError {
             Self::ControlProtocol(detail) => {
                 write!(formatter, "tmux control protocol failed: {detail}")
             }
-            Self::Recording(error) => write!(formatter, "terminal recording failed; output paused: {error}"),
+            Self::Recording(error) => {
+                write!(
+                    formatter,
+                    "terminal recording failed; output paused: {error}"
+                )
+            }
             Self::Io(error) => write!(formatter, "terminal stream I/O failed: {error}"),
             Self::Json(error) => write!(formatter, "terminal stream JSON failed: {error}"),
             Self::SessionUnavailable => {
@@ -163,11 +579,24 @@ enum ClientEvent {
         rows: u16,
         #[serde(default)]
         warm: bool,
+        #[serde(default)]
+        flow: bool,
+    },
+    Flow {
+        bytes: usize,
     },
     Focus,
+    Pause,
+    Resume,
     Ping,
-    Resize { cols: u16, rows: u16 },
-    Resync { cols: u16, rows: u16 },
+    Resize {
+        cols: u16,
+        rows: u16,
+    },
+    Resync {
+        cols: u16,
+        rows: u16,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -204,7 +633,40 @@ impl TerminalGeometry {
 
 struct ReplaySnapshot {
     geometry: TerminalGeometry,
+    alternate: bool,
     bytes: Vec<u8>,
+}
+
+enum PendingControlOp {
+    Pause {
+        rx: oneshot::Receiver<Result<Vec<ControlReply>, StreamError>>,
+        deadline: Time,
+    },
+    Repaint {
+        barrier: u64,
+        barrier_seen: bool,
+        rx: oneshot::Receiver<Result<Vec<ControlReply>, StreamError>>,
+        deadline: Time,
+    },
+}
+
+async fn drain_pending_control_op(
+    cx: &Cx,
+    pending: &mut Option<PendingControlOp>,
+) -> Result<(), StreamError> {
+    let Some(op) = pending.take() else {
+        return Ok(());
+    };
+    let (mut rx, deadline, label) = match op {
+        PendingControlOp::Pause { rx, deadline } => (rx, deadline, "tmux control pause"),
+        PendingControlOp::Repaint { rx, deadline, .. } => (rx, deadline, "tmux visible repaint"),
+    };
+    match select2_biased(rx.recv(cx), sleep_until(deadline)).await {
+        Select2::First(Ok(Ok(_))) => Ok(()),
+        Select2::First(Ok(Err(error))) => Err(error),
+        Select2::First(Err(_)) => Err(StreamError::ControlClosed),
+        Select2::Second(()) => Err(StreamError::Timeout(label)),
+    }
 }
 
 enum ControlNotification {
@@ -266,16 +728,50 @@ struct PongEvent {
     r#type: &'static str,
 }
 
+trait WsSink {
+    fn send_msg<'a>(
+        &'a mut self,
+        cx: &'a Cx,
+        message: Message,
+    ) -> Pin<Box<dyn Future<Output = Result<(), StreamError>> + Send + 'a>>;
+}
+
+impl WsSink for ServerWebSocket<TcpStream> {
+    fn send_msg<'a>(
+        &'a mut self,
+        cx: &'a Cx,
+        message: Message,
+    ) -> Pin<Box<dyn Future<Output = Result<(), StreamError>> + Send + 'a>> {
+        Box::pin(async move {
+            self.send(cx, message)
+                .await
+                .map_err(|_| StreamError::ControlClosed)
+        })
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_terminal_socket(
-    mut socket: WebSocket,
+    cx: Cx,
+    mut socket: ServerWebSocket<TcpStream>,
+    runtime: RuntimeHandle,
     terminal: Arc<TerminalService>,
     pane: StreamPane,
     actor: String,
     auth: Arc<HttpAuth>,
     context: SessionContext,
 ) {
-    if let Err(error) =
-        run_terminal_socket_inner(&mut socket, terminal, pane, actor, auth, context).await
+    if let Err(error) = run_terminal_socket_inner(
+        &cx,
+        &mut socket,
+        runtime,
+        terminal,
+        pane,
+        actor,
+        auth,
+        context,
+    )
+    .await
     {
         if matches!(error, StreamError::Backpressure) {
             return;
@@ -292,18 +788,36 @@ pub(crate) async fn run_terminal_socket(
         };
         if matches!(error, StreamError::SessionUnavailable) {
             if let Ok(text) = serde_json::to_string(&event) {
-                let _ = timeout(REVOKED_CLOSE_TIMEOUT, socket.send(Message::Text(text.into()))).await;
+                let _ = timeout(
+                    wall_now(),
+                    REVOKED_CLOSE_TIMEOUT,
+                    socket.send(&cx, Message::Text(text)),
+                )
+                .await;
             }
-            let _ = timeout(REVOKED_CLOSE_TIMEOUT, socket.send(Message::Close(None))).await;
+            let _ = timeout(
+                wall_now(),
+                REVOKED_CLOSE_TIMEOUT,
+                socket.close(&cx, CloseReason::normal()),
+            )
+            .await;
             return;
         }
-        let _result = send_json(&mut socket, &event).await;
+        let _result = send_json(&cx, &mut socket, &event).await;
     }
-    let _result = timeout(WEBSOCKET_SEND_TIMEOUT, socket.send(Message::Close(None))).await;
+    let _result = timeout(
+        wall_now(),
+        WEBSOCKET_SEND_TIMEOUT,
+        socket.close(&cx, CloseReason::normal()),
+    )
+    .await;
 }
 
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn run_terminal_socket_inner(
-    socket: &mut WebSocket,
+    cx: &Cx,
+    socket: &mut ServerWebSocket<TcpStream>,
+    runtime: RuntimeHandle,
     terminal: Arc<TerminalService>,
     pane: StreamPane,
     actor: String,
@@ -313,15 +827,18 @@ async fn run_terminal_socket_inner(
     validate_termdeck_id(pane.pane_id.as_str())?;
     validate_tmux_target(pane.tmux_target.as_str())?;
     require_stream_session(&auth, &context).await?;
-    let ((mut viewport_geometry, is_warm), mut control) = tokio::try_join!(
-        receive_hello(socket),
+    let ((mut viewport_geometry, is_warm, flow_enabled), mut control) = try_join2(
+        receive_hello(cx, socket),
         TmuxControl::spawn(
+            cx,
+            runtime,
             terminal.tmux_executable(),
             pane.tmux_target.clone(),
             pane.tmux_pane_id.clone(),
             terminal.command_timeout(),
         ),
-    )?;
+    )
+    .await?;
     // Background warm connections stay passive viewers until explicit focus or input.
     let mut control_view = if is_warm {
         terminal
@@ -340,7 +857,9 @@ async fn run_terminal_socket_inner(
             }
         }
     };
-    let root = terminal.output_journal_root.clone().ok_or_else(|| StreamError::Recording(std::io::Error::other("recording root unavailable")))?;
+    let root = terminal.output_journal_root.clone().ok_or_else(|| {
+        StreamError::Recording(std::io::Error::other("recording root unavailable"))
+    })?;
     // Skip redundant latest-view journal writes when warm-connected or when a
     // verified primary pipe-pane recorder is already capturing this pane.
     let mut journal = if !is_warm && !pipe_sink_alive(root.clone(), pane.journal_id.clone()).await {
@@ -351,14 +870,15 @@ async fn run_terminal_socket_inner(
     // `TmuxControl::spawn` attaches with `CONTROL_FLAGS_VIEWER`; only an active
     // controller needs an explicit mode switch before initial replay.
     let mut writer_active = !is_warm && control_view.mine;
+    if !is_warm {
+        control.ensure_input_control(cx).await;
+    }
     if writer_active {
-        control
-            .set_writer_mode(true, viewport_geometry)
-            .await?;
+        control.set_writer_mode(cx, true, viewport_geometry).await?;
     }
     // Output resumes inside the replay transaction; anything tmux emits while
     // the replay is sent stays queued (byte-bounded) and follows it in order.
-    let replay = control.initial_replay().await?;
+    let replay = control.initial_replay(cx).await?;
     let mut geometry = replay.geometry;
     if let Some(active_journal) = journal.as_ref() {
         active_journal
@@ -367,6 +887,7 @@ async fn run_terminal_socket_inner(
     }
     require_stream_session(&auth, &context).await?;
     send_json(
+        cx,
         socket,
         &ResetEvent {
             r#type: "reset",
@@ -374,8 +895,9 @@ async fn run_terminal_socket_inner(
         },
     )
     .await?;
-    send_message(socket, Message::Binary(replay.bytes.into())).await?;
+    send_message(cx, socket, Message::Binary(Bytes::from(replay.bytes))).await?;
     send_json(
+        cx,
         socket,
         &ReadyEvent {
             r#type: "ready",
@@ -386,25 +908,94 @@ async fn run_terminal_socket_inner(
     )
     .await?;
 
-    let (mut sender, mut receiver) = socket.split();
-    let mut pending_client_messages: VecDeque<Result<Message, axum::Error>> = VecDeque::new();
-    let mut heartbeat = interval(HEARTBEAT_INTERVAL);
+    let mut pending_client_messages: VecDeque<Result<Option<Message>, ()>> = VecDeque::new();
+    let mut output_buf: Vec<u8> = Vec::with_capacity(OUTPUT_BUFFER_INITIAL_CAPACITY);
+    let mut sync_tracker = SyncOutputTracker::default();
+    sync_tracker.set_alt_screen(replay.alternate);
+    let mut output_flush_deadline: Option<Time> = None;
+    let mut next_pace_time: Time = wall_now();
+    let mut interactive_echo_until: Option<Instant> = None;
+    let mut output_paused = false;
+    let mut in_flight_output_bytes: usize = 0;
+    let mut output_window_bytes: usize = FLOW_INITIAL_WINDOW_BYTES;
+    let mut flow_collapsed = false;
+    let mut oldest_unacked_at: Option<Instant> = None;
+    let mut pending_control_op: Option<PendingControlOp> = None;
+    if is_warm {
+        control.pause_output(cx).await?;
+        output_paused = true;
+    }
+
+    let mut heartbeat = interval(wall_now(), HEARTBEAT_INTERVAL);
     heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    let mut session_check = interval(SESSION_CHECK_INTERVAL);
+    let _ = heartbeat.tick_async(cx).await;
+    let mut session_check = interval(wall_now(), SESSION_CHECK_INTERVAL);
     session_check.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let _ = session_check.tick_async(cx).await;
 
     loop {
-        // Prioritize client keystrokes/control frames ahead of pane output
-        // bursts so typing stays instant even under heavy terminal output.
-        tokio::select! {
-            biased;
-            message = async {
-                if let Some(buffered) = pending_client_messages.pop_front() {
-                    Some(buffered)
-                } else {
-                    receiver.next().await
+        let repaint_barrier_seen = matches!(
+            pending_control_op,
+            Some(PendingControlOp::Repaint {
+                barrier_seen: true,
+                ..
+            })
+        );
+        let client_fut = async {
+            if let Some(buffered) = pending_client_messages.pop_front() {
+                buffered
+            } else {
+                socket.recv(cx).await.map_err(|_| ())
+            }
+        };
+        let control_op_fut = async {
+            match pending_control_op.as_mut() {
+                Some(PendingControlOp::Pause { rx, deadline }) => {
+                    let limit = *deadline;
+                    match select2_biased(rx.recv(cx), sleep_until(limit)).await {
+                        Select2::First(res) => Ok(res),
+                        Select2::Second(()) => Err(StreamError::Timeout("tmux control pause")),
+                    }
                 }
-            } => {
+                Some(PendingControlOp::Repaint { rx, deadline, .. }) => {
+                    let limit = *deadline;
+                    match select2_biased(rx.recv(cx), sleep_until(limit)).await {
+                        Select2::First(res) => Ok(res),
+                        Select2::Second(()) => Err(StreamError::Timeout("tmux visible repaint")),
+                    }
+                }
+                None => std::future::pending().await,
+            }
+        };
+        let flush_fut = async {
+            if let Some(deadline) = output_flush_deadline {
+                sleep_until(deadline).await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+        let notification_fut = async {
+            if repaint_barrier_seen {
+                std::future::pending::<Option<ControlNotification>>().await
+            } else {
+                control.notification(cx).await
+            }
+        };
+        // Prioritize client keystrokes/control frames ahead of non-blocking
+        // control ops and pane output bursts so typing stays sub-millisecond.
+        let event = select6_biased(
+            client_fut,
+            control_op_fut,
+            flush_fut,
+            notification_fut,
+            heartbeat.tick_async(cx),
+            session_check.tick_async(cx),
+        )
+        .await;
+
+        match event {
+            Select6::First(message) => {
+                let message = message.map_err(|()| StreamError::ControlClosed)?;
                 let Some(message) = message else {
                     break;
                 };
@@ -412,26 +1003,160 @@ async fn run_terminal_socket_inner(
                 // The periodic branch separately closes an idle/output-only
                 // socket. SQLite work stays off the terminal executor thread.
                 require_stream_session(&auth, &context).await?;
-                match message.map_err(|_| StreamError::ControlClosed)? {
+                match message {
                     Message::Binary(frame) => {
                         let (sequence, bytes, kind) = parse_input_frame(frame.as_ref())?;
                         // Passive mouse input must never take a pane from another
                         // controller, including when the browser's lease view
                         // is stale. authorize_input checks the current lease.
                         if kind == InputKind::Raw && (!control_view.mine || !writer_active) {
-                            if journal.is_none() && !pipe_sink_alive(root.clone(), pane.journal_id.clone()).await {
-                                journal = Some(AsyncJournal::spawn(root.clone(), pane.journal_id.clone()));
+                            control.ensure_input_control(cx).await;
+                            if journal.is_none()
+                                && !pipe_sink_alive(root.clone(), pane.journal_id.clone()).await
+                            {
+                                journal = Some(AsyncJournal::spawn(
+                                    root.clone(),
+                                    pane.journal_id.clone(),
+                                ));
                             }
                             control_view = terminal
                                 .acquire(pane.pane_id.as_str(), actor.as_str(), unix_ms(), true)
                                 .await?;
                             writer_active = control_view.mine;
-                            control.set_writer_mode(writer_active, viewport_geometry).await?;
-                            send_sink_json(&mut sender, &ControlEvent { r#type: "control", control: &control_view, focused: false }).await?;
+                            control
+                                .set_writer_mode(cx, writer_active, viewport_geometry)
+                                .await?;
+                            send_sink_json(
+                                cx,
+                                socket,
+                                &ControlEvent {
+                                    r#type: "control",
+                                    control: &control_view,
+                                    focused: false,
+                                },
+                            )
+                            .await?;
+                        }
+                        if kind == InputKind::Raw && output_paused {
+                            drain_pending_control_op(cx, &mut pending_control_op).await?;
+                            output_paused = false;
+                            flow_collapsed = false;
+                            in_flight_output_bytes = 0;
+                            output_window_bytes = FLOW_INITIAL_WINDOW_BYTES;
+                            oldest_unacked_at = None;
+                            output_buf.clear();
+                            output_flush_deadline = None;
+                            sync_tracker.reset_sync();
+                            let (resynced_geometry, resynced_alt) = send_sink_resync(
+                                cx,
+                                socket,
+                                &mut control,
+                                &control_view,
+                                viewport_geometry,
+                                journal.as_ref(),
+                                &auth,
+                                &context,
+                            )
+                            .await?;
+                            geometry = resynced_geometry;
+                            sync_tracker.set_alt_screen(resynced_alt);
+                        }
+                        // Coalesce back-to-back MouseMotion hover frames to the latest
+                        // coordinate while preserving strict causal barriers before any
+                        // click/keystroke/wheel/text frame AND emitting ordered acks.
+                        if kind == InputKind::MouseMotion {
+                            let mut motion_frames = Vec::with_capacity(8);
+                            let mut tail_messages = Vec::with_capacity(8);
+                            motion_frames.push((sequence, bytes.to_vec()));
+                            let mut last_seq = sequence;
+                            while motion_frames.len() < 64 {
+                                let next_item =
+                                    if let Some(buffered) = pending_client_messages.pop_front() {
+                                        Some(buffered)
+                                    } else {
+                                        try_recv_ready(cx, socket).await
+                                    };
+                                let Some(next_result) = next_item else {
+                                    break;
+                                };
+                                match next_result {
+                                    Ok(Some(Message::Binary(next_bin))) => {
+                                        if let Ok((next_seq, next_bytes, InputKind::MouseMotion)) =
+                                            parse_input_frame(next_bin.as_ref())
+                                            && last_seq.checked_add(1) == Some(next_seq)
+                                        {
+                                            motion_frames.push((next_seq, next_bytes.to_vec()));
+                                            tail_messages.push(next_bin);
+                                            last_seq = next_seq;
+                                        } else {
+                                            pending_client_messages
+                                                .push_front(Ok(Some(Message::Binary(next_bin))));
+                                            break;
+                                        }
+                                    }
+                                    other => {
+                                        pending_client_messages.push_front(other);
+                                        break;
+                                    }
+                                }
+                            }
+                            if motion_frames.len() > 1 {
+                                if let Some(batch_permit) = terminal
+                                    .authorize_raw_batch(
+                                        pane.pane_id.as_str(),
+                                        actor.as_str(),
+                                        &motion_frames,
+                                        InputKind::MouseMotion.domain(),
+                                        unix_ms(),
+                                    )
+                                    .await?
+                                {
+                                    let latest = motion_frames
+                                        .last()
+                                        .map_or(bytes, |(_, payload)| payload.as_slice());
+                                    match control.send_input(cx, latest).await {
+                                        Ok(()) => {
+                                            control_view = terminal
+                                                .complete_raw_batch(
+                                                    batch_permit,
+                                                    InputOutcome::Committed,
+                                                    unix_ms(),
+                                                )
+                                                .await?;
+                                            send_batch_acks(
+                                                cx,
+                                                socket,
+                                                &motion_frames,
+                                                &control_view,
+                                            )
+                                            .await?;
+                                            continue;
+                                        }
+                                        Err(error) => {
+                                            let _result = terminal
+                                                .complete_raw_batch(
+                                                    batch_permit,
+                                                    InputOutcome::Indeterminate,
+                                                    unix_ms(),
+                                                )
+                                                .await;
+                                            return Err(error);
+                                        }
+                                    }
+                                } else {
+                                    for tail_bin in tail_messages.into_iter().rev() {
+                                        pending_client_messages
+                                            .push_front(Ok(Some(Message::Binary(tail_bin))));
+                                    }
+                                }
+                            }
                         }
                         // Keep a standalone Ctrl+L distinct from adjacent keystrokes.
                         // Never interpret form feeds inside a paste as shortcuts.
-                        if kind == InputKind::Raw && bytes != CTRL_L && bytes.len() <= INPUT_CHUNK_BYTES {
+                        if kind == InputKind::Raw
+                            && bytes != CTRL_L
+                            && bytes.len() <= INPUT_CHUNK_BYTES
+                        {
                             let mut raw_frames = Vec::with_capacity(8);
                             let mut raw_messages = Vec::with_capacity(8);
                             let mut coalesced = Vec::with_capacity(bytes.len().max(64));
@@ -439,14 +1164,11 @@ async fn run_terminal_socket_inner(
                             coalesced.extend_from_slice(bytes);
                             let mut last_seq = sequence;
                             while raw_frames.len() < 64 && pending_client_messages.is_empty() {
-                                let Some(next_item) = receiver.next().now_or_never() else {
-                                    break;
-                                };
-                                let Some(next_result) = next_item else {
+                                let Some(next_result) = try_recv_ready(cx, socket).await else {
                                     break;
                                 };
                                 match next_result {
-                                    Ok(Message::Binary(next_bin)) => {
+                                    Ok(Some(Message::Binary(next_bin))) => {
                                         if let Ok((next_seq, next_bytes, InputKind::Raw)) =
                                             parse_input_frame(next_bin.as_ref())
                                             && next_bytes != CTRL_L
@@ -460,7 +1182,7 @@ async fn run_terminal_socket_inner(
                                             last_seq = next_seq;
                                         } else {
                                             pending_client_messages
-                                                .push_back(Ok(Message::Binary(next_bin)));
+                                                .push_back(Ok(Some(Message::Binary(next_bin))));
                                             break;
                                         }
                                     }
@@ -481,7 +1203,7 @@ async fn run_terminal_socket_inner(
                                     )
                                     .await?
                                 {
-                                    match control.send_input(&coalesced).await {
+                                    match control.send_input(cx, &coalesced).await {
                                         Ok(()) => {
                                             control_view = terminal
                                                 .complete_raw_batch(
@@ -490,32 +1212,51 @@ async fn run_terminal_socket_inner(
                                                     unix_ms(),
                                                 )
                                                 .await?;
-                                            timeout(WEBSOCKET_SEND_TIMEOUT, async {
-                                                for (ack_seq, _) in &raw_frames {
-                                                    let mut ack_view = control_view.clone();
-                                                    ack_view.next_sequence = control_view
-                                                        .next_sequence
-                                                        .map(|_| ack_seq.saturating_add(1));
-                                                    let text = serde_json::to_string(&AckEvent {
-                                                        r#type: "ack",
-                                                        sequence: *ack_seq,
-                                                        control: &ack_view,
-                                                        duplicate: false,
-                                                        history_preserved: false,
-                                                    })
-                                                    .map_err(StreamError::Json)?;
-                                                    sender
-                                                        .feed(Message::Text(text.into()))
-                                                        .await
-                                                        .map_err(|_| StreamError::ControlClosed)?;
+                                            send_batch_acks(cx, socket, &raw_frames, &control_view)
+                                                .await?;
+                                            interactive_echo_until =
+                                                Some(Instant::now() + INTERACTIVE_ECHO_BOOST);
+                                            next_pace_time = wall_now();
+                                            if !output_buf.is_empty()
+                                                && !flow_collapsed
+                                                && !output_paused
+                                                && (!flow_enabled
+                                                    || in_flight_output_bytes < output_window_bytes)
+                                            {
+                                                output_flush_deadline = None;
+                                                let sent = flush_output_buffer(
+                                                    cx,
+                                                    socket,
+                                                    &mut output_buf,
+                                                    journal.as_ref(),
+                                                    &auth,
+                                                    &context,
+                                                )
+                                                .await?;
+                                                if flow_enabled && sent > 0 {
+                                                    if in_flight_output_bytes == 0 {
+                                                        oldest_unacked_at = Some(Instant::now());
+                                                    }
+                                                    in_flight_output_bytes =
+                                                        in_flight_output_bytes.saturating_add(sent);
                                                 }
-                                                sender
-                                                    .flush()
-                                                    .await
-                                                    .map_err(|_| StreamError::ControlClosed)
-                                            })
-                                            .await
-                                            .map_err(|_| StreamError::Backpressure)??;
+                                            } else if flow_enabled
+                                                && flow_collapsed
+                                                && !output_paused
+                                                && pending_control_op.is_none()
+                                                && in_flight_output_bytes <= output_window_bytes
+                                            {
+                                                let (barrier, rx) =
+                                                    control.begin_fast_visible_repaint(cx).await?;
+                                                pending_control_op =
+                                                    Some(PendingControlOp::Repaint {
+                                                        barrier,
+                                                        barrier_seen: false,
+                                                        rx,
+                                                        deadline: control
+                                                            .command_timeout_deadline(),
+                                                    });
+                                            }
                                             continue;
                                         }
                                         Err(error) => {
@@ -532,7 +1273,7 @@ async fn run_terminal_socket_inner(
                                 } else {
                                     for tail_bin in raw_messages.into_iter().rev() {
                                         pending_client_messages
-                                            .push_front(Ok(Message::Binary(tail_bin)));
+                                            .push_front(Ok(Some(Message::Binary(tail_bin))));
                                     }
                                 }
                             }
@@ -550,22 +1291,110 @@ async fn run_terminal_socket_inner(
                         match decision {
                             InputDecision::Duplicate(view) => {
                                 control_view = view;
-                                send_sink_json(&mut sender, &AckEvent { r#type: "ack", sequence, control: &control_view, duplicate: true, history_preserved: false }).await?;
+                                send_sink_json(
+                                    cx,
+                                    socket,
+                                    &AckEvent {
+                                        r#type: "ack",
+                                        sequence,
+                                        control: &control_view,
+                                        duplicate: true,
+                                        history_preserved: false,
+                                    },
+                                )
+                                .await?;
                             }
                             InputDecision::Execute(permit) => {
                                 let delivered = match kind {
-                                    InputKind::Raw if bytes == CTRL_L => control.handle_ctrl_l().await,
-                                    InputKind::Raw | InputKind::MouseMotion => control.send_input(bytes).await.map(|()| false),
-                                    InputKind::MouseWheel => control.send_mouse_wheel(bytes).await.map(|()| false),
-                                    InputKind::ApplicationScroll => control.send_application_scroll(bytes).await.map(|()| false),
+                                    InputKind::Raw if bytes == CTRL_L => {
+                                        control.handle_ctrl_l(cx).await
+                                    }
+                                    InputKind::Raw | InputKind::MouseMotion => {
+                                        control.send_input(cx, bytes).await.map(|()| false)
+                                    }
+                                    InputKind::MouseWheel => {
+                                        control.send_mouse_wheel(cx, bytes).await.map(|()| false)
+                                    }
+                                    InputKind::ApplicationScroll => control
+                                        .send_application_scroll(cx, bytes)
+                                        .await
+                                        .map(|()| false),
                                 };
                                 match delivered {
                                     Ok(history_preserved) => {
-                                        control_view = terminal.complete_input(permit, InputOutcome::Committed, unix_ms()).await?;
-                                        send_sink_json(&mut sender, &AckEvent { r#type: "ack", sequence, control: &control_view, duplicate: false, history_preserved }).await?;
+                                        control_view = terminal
+                                            .complete_input(
+                                                permit,
+                                                InputOutcome::Committed,
+                                                unix_ms(),
+                                            )
+                                            .await?;
+                                        send_sink_json(
+                                            cx,
+                                            socket,
+                                            &AckEvent {
+                                                r#type: "ack",
+                                                sequence,
+                                                control: &control_view,
+                                                duplicate: false,
+                                                history_preserved,
+                                            },
+                                        )
+                                        .await?;
+                                        if kind == InputKind::Raw {
+                                            interactive_echo_until =
+                                                Some(Instant::now() + INTERACTIVE_ECHO_BOOST);
+                                            next_pace_time = wall_now();
+                                            if !output_buf.is_empty()
+                                                && !flow_collapsed
+                                                && !output_paused
+                                                && (!flow_enabled
+                                                    || in_flight_output_bytes < output_window_bytes)
+                                            {
+                                                output_flush_deadline = None;
+                                                let sent = flush_output_buffer(
+                                                    cx,
+                                                    socket,
+                                                    &mut output_buf,
+                                                    journal.as_ref(),
+                                                    &auth,
+                                                    &context,
+                                                )
+                                                .await?;
+                                                if flow_enabled && sent > 0 {
+                                                    if in_flight_output_bytes == 0 {
+                                                        oldest_unacked_at = Some(Instant::now());
+                                                    }
+                                                    in_flight_output_bytes =
+                                                        in_flight_output_bytes.saturating_add(sent);
+                                                }
+                                            } else if flow_enabled
+                                                && flow_collapsed
+                                                && !output_paused
+                                                && pending_control_op.is_none()
+                                                && in_flight_output_bytes <= output_window_bytes
+                                            {
+                                                let (barrier, rx) =
+                                                    control.begin_fast_visible_repaint(cx).await?;
+                                                pending_control_op =
+                                                    Some(PendingControlOp::Repaint {
+                                                        barrier,
+                                                        barrier_seen: false,
+                                                        rx,
+                                                        deadline: control
+                                                            .command_timeout_deadline(),
+                                                    });
+                                            }
+                                        }
                                     }
                                     Err(error) => {
-                                        let _result = terminal.complete_input(permit, InputOutcome::Indeterminate, unix_ms()).await;
+                                        let _result = terminal
+                                            .complete_input(
+                                                permit,
+                                                InputOutcome::Indeterminate,
+                                                unix_ms(),
+                                            )
+                                            .await;
                                         return Err(error);
                                     }
                                 }
@@ -577,19 +1406,177 @@ async fn run_terminal_socket_inner(
                             return Err(StreamError::ClientProtocol("text frame is too large"));
                         }
                         match serde_json::from_str::<ClientEvent>(text.as_str())? {
-                            ClientEvent::Hello { .. } => return Err(StreamError::ClientProtocol("hello may only be sent once")),
+                            ClientEvent::Hello { .. } => {
+                                return Err(StreamError::ClientProtocol(
+                                    "hello may only be sent once",
+                                ));
+                            }
+                            ClientEvent::Flow { bytes } => {
+                                if flow_enabled {
+                                    if let Some(started) = oldest_unacked_at
+                                        && (bytes >= 4 * 1024
+                                            || in_flight_output_bytes >= FLOW_MIN_WINDOW_BYTES)
+                                    {
+                                        output_window_bytes = adjust_flow_window(
+                                            output_window_bytes,
+                                            started.elapsed().as_millis(),
+                                        );
+                                    }
+                                    in_flight_output_bytes =
+                                        in_flight_output_bytes.saturating_sub(bytes);
+                                    if in_flight_output_bytes == 0 {
+                                        oldest_unacked_at = None;
+                                    } else if bytes > 0 {
+                                        oldest_unacked_at = Some(Instant::now());
+                                    }
+                                    if flow_collapsed
+                                        && !output_paused
+                                        && pending_control_op.is_none()
+                                        && in_flight_output_bytes <= output_window_bytes / 2
+                                    {
+                                        let (barrier, rx) =
+                                            control.begin_fast_visible_repaint(cx).await?;
+                                        pending_control_op = Some(PendingControlOp::Repaint {
+                                            barrier,
+                                            barrier_seen: false,
+                                            rx,
+                                            deadline: control.command_timeout_deadline(),
+                                        });
+                                    } else if !flow_collapsed
+                                        && !output_paused
+                                        && !output_buf.is_empty()
+                                        && in_flight_output_bytes < output_window_bytes
+                                    {
+                                        output_flush_deadline = None;
+                                        let sent = flush_output_buffer(
+                                            cx,
+                                            socket,
+                                            &mut output_buf,
+                                            journal.as_ref(),
+                                            &auth,
+                                            &context,
+                                        )
+                                        .await?;
+                                        if sent > 0 {
+                                            if in_flight_output_bytes == 0 {
+                                                oldest_unacked_at = Some(Instant::now());
+                                            }
+                                            in_flight_output_bytes =
+                                                in_flight_output_bytes.saturating_add(sent);
+                                        }
+                                        next_pace_time = advance_pace_time(wall_now());
+                                    }
+                                }
+                            }
+                            ClientEvent::Pause => {
+                                drain_pending_control_op(cx, &mut pending_control_op).await?;
+                                if !output_buf.is_empty() {
+                                    let sent = flush_output_buffer(
+                                        cx,
+                                        socket,
+                                        &mut output_buf,
+                                        journal.as_ref(),
+                                        &auth,
+                                        &context,
+                                    )
+                                    .await?;
+                                    if flow_enabled && sent > 0 {
+                                        if in_flight_output_bytes == 0 {
+                                            oldest_unacked_at = Some(Instant::now());
+                                        }
+                                        in_flight_output_bytes =
+                                            in_flight_output_bytes.saturating_add(sent);
+                                    }
+                                }
+                                output_flush_deadline = None;
+                                if !output_paused && !flow_collapsed {
+                                    control.pause_output(cx).await?;
+                                }
+                                output_paused = true;
+                                flow_collapsed = false;
+                            }
+                            ClientEvent::Resume => {
+                                drain_pending_control_op(cx, &mut pending_control_op).await?;
+                                control.ensure_input_control(cx).await;
+                                if output_paused || flow_collapsed {
+                                    output_paused = false;
+                                    flow_collapsed = false;
+                                    in_flight_output_bytes = 0;
+                                    output_window_bytes = FLOW_INITIAL_WINDOW_BYTES;
+                                    oldest_unacked_at = None;
+                                    output_buf.clear();
+                                    output_flush_deadline = None;
+                                    sync_tracker.reset_sync();
+                                    let (resynced_geometry, resynced_alt) = send_sink_resync(
+                                        cx,
+                                        socket,
+                                        &mut control,
+                                        &control_view,
+                                        viewport_geometry,
+                                        journal.as_ref(),
+                                        &auth,
+                                        &context,
+                                    )
+                                    .await?;
+                                    geometry = resynced_geometry;
+                                    sync_tracker.set_alt_screen(resynced_alt);
+                                }
+                            }
                             ClientEvent::Focus => {
+                                drain_pending_control_op(cx, &mut pending_control_op).await?;
+                                control.ensure_input_control(cx).await;
                                 // The cached view can predate HTTP management or
                                 // another stream. Focus must check current ownership.
-                                if journal.is_none() && !pipe_sink_alive(root.clone(), pane.journal_id.clone()).await {
-                                    journal = Some(AsyncJournal::spawn(root.clone(), pane.journal_id.clone()));
+                                if journal.is_none()
+                                    && !pipe_sink_alive(root.clone(), pane.journal_id.clone()).await
+                                {
+                                    journal = Some(AsyncJournal::spawn(
+                                        root.clone(),
+                                        pane.journal_id.clone(),
+                                    ));
                                 }
-                                control_view = terminal.focus(pane.pane_id.as_str(), actor.as_str(), unix_ms()).await?;
+                                control_view =
+                                    focus_pane_control(&terminal, &pane, actor.clone()).await?;
                                 writer_active = control_view.mine;
-                                control.set_writer_mode(writer_active, viewport_geometry).await?;
-                                send_sink_json(&mut sender, &ControlEvent { r#type: "control", control: &control_view, focused: true }).await?;
+                                control
+                                    .set_writer_mode(cx, writer_active, viewport_geometry)
+                                    .await?;
+                                send_sink_json(
+                                    cx,
+                                    socket,
+                                    &ControlEvent {
+                                        r#type: "control",
+                                        control: &control_view,
+                                        focused: true,
+                                    },
+                                )
+                                .await?;
+                                if output_paused || flow_collapsed {
+                                    output_paused = false;
+                                    flow_collapsed = false;
+                                    in_flight_output_bytes = 0;
+                                    output_window_bytes = FLOW_INITIAL_WINDOW_BYTES;
+                                    oldest_unacked_at = None;
+                                    output_buf.clear();
+                                    output_flush_deadline = None;
+                                    sync_tracker.reset_sync();
+                                    let (resynced_geometry, resynced_alt) = send_sink_resync(
+                                        cx,
+                                        socket,
+                                        &mut control,
+                                        &control_view,
+                                        viewport_geometry,
+                                        journal.as_ref(),
+                                        &auth,
+                                        &context,
+                                    )
+                                    .await?;
+                                    geometry = resynced_geometry;
+                                    sync_tracker.set_alt_screen(resynced_alt);
+                                }
                             }
                             ClientEvent::Resize { cols, rows } => {
+                                drain_pending_control_op(cx, &mut pending_control_op).await?;
                                 viewport_geometry = TerminalGeometry::new(cols, rows)?;
                                 if control_view.mine {
                                     control_view = terminal
@@ -597,9 +1584,12 @@ async fn run_terminal_socket_inner(
                                         .await?;
                                     writer_active = control_view.mine;
                                     if !control_view.mine {
-                                        control.set_writer_mode(false, viewport_geometry).await?;
+                                        control
+                                            .set_writer_mode(cx, false, viewport_geometry)
+                                            .await?;
                                         send_sink_json(
-                                            &mut sender,
+                                            cx,
+                                            socket,
                                             &ControlEvent {
                                                 r#type: "control",
                                                 control: &control_view,
@@ -609,31 +1599,58 @@ async fn run_terminal_socket_inner(
                                         .await?;
                                         continue;
                                     }
-                                    control.set_writer_mode(true, viewport_geometry).await?;
-                                    let observed = control.current_geometry().await?;
+                                    control.set_writer_mode(cx, true, viewport_geometry).await?;
+                                    let observed = control.current_geometry(cx).await?;
                                     if observed != geometry {
-                                        geometry = send_sink_resync(
-                                            &mut sender,
+                                        output_buf.clear();
+                                        output_flush_deadline = None;
+                                        sync_tracker.reset_sync();
+                                        output_paused = false;
+                                        flow_collapsed = false;
+                                        in_flight_output_bytes = 0;
+                                        output_window_bytes = FLOW_INITIAL_WINDOW_BYTES;
+                                        oldest_unacked_at = None;
+                                        let (resynced_geometry, resynced_alt) = send_sink_resync(
+                                            cx,
+                                            socket,
                                             &mut control,
                                             &control_view,
                                             viewport_geometry,
                                             journal.as_ref(),
                                             &auth,
                                             &context,
-                                        ).await?;
+                                        )
+                                        .await?;
+                                        geometry = resynced_geometry;
+                                        sync_tracker.set_alt_screen(resynced_alt);
                                     } else {
-                                        send_sink_json(&mut sender, &ResyncedEvent {
-                                            r#type: "resynced",
-                                            control: &control_view,
-                                            geometry,
-                                        }).await?;
+                                        send_sink_json(
+                                            cx,
+                                            socket,
+                                            &ResyncedEvent {
+                                                r#type: "resynced",
+                                                control: &control_view,
+                                                geometry,
+                                            },
+                                        )
+                                        .await?;
                                     }
                                 }
                             }
                             ClientEvent::Resync { cols, rows } => {
+                                drain_pending_control_op(cx, &mut pending_control_op).await?;
                                 viewport_geometry = TerminalGeometry::new(cols, rows)?;
-                                geometry = send_sink_resync(
-                                    &mut sender,
+                                output_buf.clear();
+                                output_flush_deadline = None;
+                                sync_tracker.reset_sync();
+                                output_paused = false;
+                                flow_collapsed = false;
+                                in_flight_output_bytes = 0;
+                                output_window_bytes = FLOW_INITIAL_WINDOW_BYTES;
+                                oldest_unacked_at = None;
+                                let (resynced_geometry, resynced_alt) = send_sink_resync(
+                                    cx,
+                                    socket,
                                     &mut control,
                                     &control_view,
                                     viewport_geometry,
@@ -642,53 +1659,83 @@ async fn run_terminal_socket_inner(
                                     &context,
                                 )
                                 .await?;
+                                geometry = resynced_geometry;
+                                sync_tracker.set_alt_screen(resynced_alt);
                             }
                             ClientEvent::Ping => {
-                                send_sink_json(&mut sender, &PongEvent { r#type: "pong" }).await?;
+                                send_sink_json(cx, socket, &PongEvent { r#type: "pong" }).await?;
                             }
                         }
                     }
                     Message::Ping(value) => {
-                        send_sink_message(&mut sender, Message::Pong(value)).await?;
+                        send_sink_message(cx, socket, Message::Pong(value)).await?;
                     }
                     Message::Pong(_) => {}
                     Message::Close(_) => break,
                 }
             }
-            notification = control.notification() => {
-                let Some(notification) = notification else {
-                    return Err(StreamError::ControlClosed);
-                };
-                match notification {
-                    ControlNotification::Output(output) => {
-                        let output = control.coalesce_output(output);
-                        if let Some(active_journal) = journal.as_ref() {
-                            active_journal
-                                .enqueue(&output, None)
-                                .map_err(StreamError::Recording)?;
+            Select6::Second(op_result) => {
+                let completed = pending_control_op.take();
+                let replies = op_result?.map_err(|_| StreamError::ControlClosed)??;
+                match completed {
+                    Some(PendingControlOp::Pause { .. }) => {
+                        let interactive_boost =
+                            interactive_echo_until.is_some_and(|until| Instant::now() < until);
+                        let ready_to_repaint = flow_enabled
+                            && flow_collapsed
+                            && !output_paused
+                            && (in_flight_output_bytes <= output_window_bytes / 2
+                                || (interactive_boost
+                                    && in_flight_output_bytes <= output_window_bytes));
+                        if ready_to_repaint {
+                            let (barrier, rx) = control.begin_fast_visible_repaint(cx).await?;
+                            pending_control_op = Some(PendingControlOp::Repaint {
+                                barrier,
+                                barrier_seen: false,
+                                rx,
+                                deadline: control.command_timeout_deadline(),
+                            });
                         }
-                        require_stream_session(&auth, &context).await?;
-                        send_sink_message_authed(
-                            &mut sender,
-                            Message::Binary(output.into()),
-                            &auth,
-                            &context,
-                        )
-                        .await?;
                     }
-                    ControlNotification::ReplayBarrier(_) => {}
-                    ControlNotification::LayoutChanged => {
-                        let was_mine = control_view.mine;
-                        if was_mine {
-                            control_view = terminal
-                                .status(pane.pane_id.as_str(), actor.as_str(), unix_ms())
-                                .await?;
-                            writer_active = control_view.mine;
-                        }
-                        let observed = control.current_geometry().await?;
-                        if observed != geometry {
-                            geometry = send_sink_resync(
-                                &mut sender,
+                    Some(PendingControlOp::Repaint {
+                        barrier,
+                        barrier_seen,
+                        ..
+                    }) => {
+                        flow_collapsed = false;
+                        output_buf.clear();
+                        output_flush_deadline = None;
+                        sync_tracker.reset_sync();
+                        if let Some(repaint) = control.finish_fast_visible_repaint(
+                            barrier,
+                            barrier_seen,
+                            replies,
+                            geometry,
+                        )? {
+                            let sent = send_output_slice(
+                                cx,
+                                socket,
+                                repaint.as_slice(),
+                                journal.as_ref(),
+                                &auth,
+                                &context,
+                            )
+                            .await?;
+                            if sent > 0 {
+                                if in_flight_output_bytes == 0 {
+                                    oldest_unacked_at = Some(Instant::now());
+                                }
+                                in_flight_output_bytes =
+                                    in_flight_output_bytes.saturating_add(sent);
+                            }
+                            next_pace_time = advance_pace_time(wall_now());
+                        } else {
+                            in_flight_output_bytes = 0;
+                            output_window_bytes = FLOW_INITIAL_WINDOW_BYTES;
+                            oldest_unacked_at = None;
+                            let (resynced_geometry, resynced_alt) = send_sink_resync(
+                                cx,
+                                socket,
                                 &mut control,
                                 &control_view,
                                 viewport_geometry,
@@ -697,10 +1744,210 @@ async fn run_terminal_socket_inner(
                                 &context,
                             )
                             .await?;
+                            geometry = resynced_geometry;
+                            sync_tracker.set_alt_screen(resynced_alt);
+                            next_pace_time = advance_pace_time(wall_now());
+                        }
+                    }
+                    None => {}
+                }
+            }
+            Select6::Third(()) => {
+                output_flush_deadline = None;
+                if !output_buf.is_empty()
+                    && (!flow_enabled
+                        || in_flight_output_bytes < output_window_bytes
+                        || oldest_unacked_at
+                            .is_some_and(|sent| sent.elapsed() >= FLOW_STALL_TIMEOUT))
+                {
+                    if flow_enabled
+                        && in_flight_output_bytes >= output_window_bytes
+                        && oldest_unacked_at
+                            .is_some_and(|sent| sent.elapsed() >= FLOW_STALL_TIMEOUT)
+                    {
+                        in_flight_output_bytes = 0;
+                        oldest_unacked_at = None;
+                    }
+                    let sent = flush_output_buffer(
+                        cx,
+                        socket,
+                        &mut output_buf,
+                        journal.as_ref(),
+                        &auth,
+                        &context,
+                    )
+                    .await?;
+                    if flow_enabled && sent > 0 {
+                        if in_flight_output_bytes == 0 {
+                            oldest_unacked_at = Some(Instant::now());
+                        }
+                        in_flight_output_bytes = in_flight_output_bytes.saturating_add(sent);
+                    }
+                    next_pace_time = advance_pace_time(wall_now());
+                }
+            }
+            Select6::Fourth(notification) => {
+                let Some(notification) = notification else {
+                    return Err(StreamError::ControlClosed);
+                };
+                match notification {
+                    ControlNotification::Output(output) => {
+                        if flow_collapsed || output_paused {
+                            continue;
+                        }
+                        if flow_enabled
+                            && in_flight_output_bytes >= output_window_bytes
+                            && oldest_unacked_at
+                                .is_some_and(|sent| sent.elapsed() >= FLOW_STALL_TIMEOUT)
+                        {
+                            in_flight_output_bytes = 0;
+                            oldest_unacked_at = None;
+                        }
+                        let start = output_buf.len();
+                        output_buf.extend_from_slice(&output);
+                        let collapse_limit = if sync_tracker.in_alt_screen() {
+                            FLOW_ALT_COLLAPSE_BYTES
+                        } else {
+                            FLOW_NORMAL_COLLAPSE_BYTES
+                        };
+                        let max_coalesce = if !flow_enabled {
+                            MAX_OUTPUT_FRAME_BYTES
+                        } else if in_flight_output_bytes >= output_window_bytes {
+                            collapse_limit
+                        } else {
+                            output_window_bytes.max(24 * 1024)
+                        };
+                        control.coalesce_output_into(&mut output_buf, max_coalesce);
+                        let obs = sync_tracker.observe(&output_buf[start..]);
+                        if flow_enabled && in_flight_output_bytes >= output_window_bytes {
+                            let collapse_limit = if sync_tracker.in_alt_screen() {
+                                FLOW_ALT_COLLAPSE_BYTES
+                            } else {
+                                FLOW_NORMAL_COLLAPSE_BYTES
+                            };
+                            if output_buf.len() >= collapse_limit && pending_control_op.is_none() {
+                                flow_collapsed = true;
+                                output_buf.clear();
+                                output_flush_deadline = None;
+                                sync_tracker.reset_sync();
+                                let rx = control.begin_pause_output(cx).await?;
+                                pending_control_op = Some(PendingControlOp::Pause {
+                                    rx,
+                                    deadline: control.command_timeout_deadline(),
+                                });
+                            } else {
+                                output_flush_deadline = None;
+                            }
+                            continue;
+                        }
+                        let now = wall_now();
+                        let interactive_boost =
+                            interactive_echo_until.is_some_and(|until| Instant::now() < until);
+                        let effective_pace = if interactive_boost {
+                            now
+                        } else {
+                            next_pace_time
+                        };
+                        match decide_output_pace(
+                            now,
+                            output_buf.len(),
+                            obs,
+                            control.has_deferred_non_output(),
+                            effective_pace,
+                            output_flush_deadline,
+                        ) {
+                            OutputPaceAction::FlushNow => {
+                                output_flush_deadline = None;
+                                let sent = flush_output_buffer(
+                                    cx,
+                                    socket,
+                                    &mut output_buf,
+                                    journal.as_ref(),
+                                    &auth,
+                                    &context,
+                                )
+                                .await?;
+                                if flow_enabled && sent > 0 {
+                                    if in_flight_output_bytes == 0 {
+                                        oldest_unacked_at = Some(Instant::now());
+                                    }
+                                    in_flight_output_bytes =
+                                        in_flight_output_bytes.saturating_add(sent);
+                                }
+                                next_pace_time = advance_pace_time(wall_now());
+                            }
+                            OutputPaceAction::DeferUntil(deadline) => {
+                                output_flush_deadline = Some(deadline);
+                            }
+                        }
+                    }
+                    ControlNotification::ReplayBarrier(observed) => {
+                        if let Some(PendingControlOp::Repaint {
+                            barrier,
+                            barrier_seen,
+                            ..
+                        }) = pending_control_op.as_mut()
+                            && *barrier == observed
+                        {
+                            *barrier_seen = true;
+                        }
+                    }
+                    ControlNotification::LayoutChanged => {
+                        drain_pending_control_op(cx, &mut pending_control_op).await?;
+                        if !output_buf.is_empty() {
+                            output_flush_deadline = None;
+                            let sent = flush_output_buffer(
+                                cx,
+                                socket,
+                                &mut output_buf,
+                                journal.as_ref(),
+                                &auth,
+                                &context,
+                            )
+                            .await?;
+                            if flow_enabled && sent > 0 {
+                                if in_flight_output_bytes == 0 {
+                                    oldest_unacked_at = Some(Instant::now());
+                                }
+                                in_flight_output_bytes =
+                                    in_flight_output_bytes.saturating_add(sent);
+                            }
+                        }
+                        let was_mine = control_view.mine;
+                        if was_mine {
+                            control_view = terminal
+                                .status(pane.pane_id.as_str(), actor.as_str(), unix_ms())
+                                .await?;
+                            writer_active = control_view.mine;
+                        }
+                        let observed = control.current_geometry(cx).await?;
+                        if observed != geometry {
+                            sync_tracker.reset_sync();
+                            output_paused = false;
+                            flow_collapsed = false;
+                            in_flight_output_bytes = 0;
+                            output_window_bytes = FLOW_INITIAL_WINDOW_BYTES;
+                            oldest_unacked_at = None;
+                            let (resynced_geometry, resynced_alt) = send_sink_resync(
+                                cx,
+                                socket,
+                                &mut control,
+                                &control_view,
+                                viewport_geometry,
+                                journal.as_ref(),
+                                &auth,
+                                &context,
+                            )
+                            .await?;
+                            geometry = resynced_geometry;
+                            sync_tracker.set_alt_screen(resynced_alt);
                         } else if was_mine && !control_view.mine {
-                            control.set_writer_mode(false, viewport_geometry).await?;
+                            control
+                                .set_writer_mode(cx, false, viewport_geometry)
+                                .await?;
                             send_sink_json_authed(
-                                &mut sender,
+                                cx,
+                                socket,
                                 &ControlEvent {
                                     r#type: "control",
                                     control: &control_view,
@@ -714,36 +1961,169 @@ async fn run_terminal_socket_inner(
                     }
                 }
             }
-            _ = heartbeat.tick() => {
+            Select6::Fifth(_) => {
                 if control_view.mine {
-                    control_view = match terminal.heartbeat(pane.pane_id.as_str(), actor.as_str(), unix_ms()).await {
+                    control_view = match terminal
+                        .heartbeat(pane.pane_id.as_str(), actor.as_str(), unix_ms())
+                        .await
+                    {
                         Ok(value) => value,
-                        Err(_error) => terminal.status(pane.pane_id.as_str(), actor.as_str(), unix_ms()).await?,
+                        Err(_error) => {
+                            terminal
+                                .status(pane.pane_id.as_str(), actor.as_str(), unix_ms())
+                                .await?
+                        }
                     };
                     if !control_view.mine && writer_active {
                         writer_active = false;
-                        control.set_writer_mode(false, viewport_geometry).await?;
+                        control
+                            .set_writer_mode(cx, false, viewport_geometry)
+                            .await?;
                     }
                     send_sink_json_authed(
-                        &mut sender,
-                        &ControlEvent { r#type: "control", control: &control_view, focused: false },
+                        cx,
+                        socket,
+                        &ControlEvent {
+                            r#type: "control",
+                            control: &control_view,
+                            focused: false,
+                        },
                         &auth,
                         &context,
                     )
                     .await?;
                 }
             }
-            _ = session_check.tick() => {
+            Select6::Sixth(_) => {
                 require_stream_session(&auth, &context).await?;
+                if flow_enabled
+                    && flow_collapsed
+                    && !output_paused
+                    && pending_control_op.is_none()
+                    && oldest_unacked_at.is_some_and(|sent| sent.elapsed() >= FLOW_STALL_TIMEOUT)
+                {
+                    in_flight_output_bytes = 0;
+                    oldest_unacked_at = None;
+                    let (barrier, rx) = control.begin_fast_visible_repaint(cx).await?;
+                    pending_control_op = Some(PendingControlOp::Repaint {
+                        barrier,
+                        barrier_seen: false,
+                        rx,
+                        deadline: control.command_timeout_deadline(),
+                    });
+                }
             }
         }
     }
     if let Some(mut active_journal) = journal.take() {
-        tokio::join!(control.shutdown(), active_journal.finish());
+        let _ = join2(control.shutdown(), active_journal.finish()).await;
     } else {
         control.shutdown().await;
     }
     Ok(())
+}
+
+#[rustfmt::skip]
+async fn focus_pane_control(
+    terminal: &TerminalService,
+    pane: &StreamPane,
+    actor: String,
+) -> Result<TerminalControlView, StreamError> {
+    Ok(terminal.focus(pane.pane_id.as_str(), actor.as_str(), unix_ms()).await?)
+}
+
+fn adjust_flow_window(current: usize, ack_elapsed_ms: u128) -> usize {
+    if ack_elapsed_ms > FLOW_TARGET_ACK_MS {
+        (current / 2).max(FLOW_MIN_WINDOW_BYTES)
+    } else if ack_elapsed_ms <= FLOW_TARGET_ACK_MS / 2 {
+        current.saturating_add(16 * 1024).min(FLOW_MAX_WINDOW_BYTES)
+    } else {
+        current
+    }
+}
+
+async fn send_output_slice<S: WsSink>(
+    cx: &Cx,
+    sink: &mut S,
+    bytes: &[u8],
+    journal: Option<&AsyncJournal>,
+    auth: &Arc<HttpAuth>,
+    context: &SessionContext,
+) -> Result<usize, StreamError> {
+    if bytes.is_empty() {
+        return Ok(0);
+    }
+    if let Some(active_journal) = journal {
+        active_journal
+            .enqueue(bytes, None)
+            .map_err(StreamError::Recording)?;
+    }
+    require_stream_session(auth, context).await?;
+    let len = bytes.len();
+    send_sink_message_authed(
+        cx,
+        sink,
+        Message::Binary(Bytes::copy_from_slice(bytes)),
+        auth,
+        context,
+    )
+    .await?;
+    Ok(len)
+}
+
+async fn flush_output_buffer<S: WsSink>(
+    cx: &Cx,
+    sink: &mut S,
+    output_buf: &mut Vec<u8>,
+    journal: Option<&AsyncJournal>,
+    auth: &Arc<HttpAuth>,
+    context: &SessionContext,
+) -> Result<usize, StreamError> {
+    if output_buf.is_empty() {
+        return Ok(0);
+    }
+    if let Some(active_journal) = journal {
+        active_journal
+            .enqueue(output_buf.as_slice(), None)
+            .map_err(StreamError::Recording)?;
+    }
+    require_stream_session(auth, context).await?;
+    let len = output_buf.len();
+    let frame = Bytes::copy_from_slice(output_buf.as_slice());
+    output_buf.clear();
+    if output_buf.capacity() > MAX_OUTPUT_FRAME_BYTES {
+        output_buf.shrink_to(OUTPUT_BUFFER_INITIAL_CAPACITY);
+    }
+    send_sink_message_authed(cx, sink, Message::Binary(frame), auth, context).await?;
+    Ok(len)
+}
+
+async fn send_batch_acks<S: WsSink>(
+    cx: &Cx,
+    sink: &mut S,
+    frames: &[(u64, Vec<u8>)],
+    control_view: &TerminalControlView,
+) -> Result<(), StreamError> {
+    timeout(wall_now(), WEBSOCKET_SEND_TIMEOUT, async {
+        for (ack_seq, _) in frames {
+            let mut ack_view = control_view.clone();
+            ack_view.next_sequence = control_view
+                .next_sequence
+                .map(|_| ack_seq.saturating_add(1));
+            let text = serde_json::to_string(&AckEvent {
+                r#type: "ack",
+                sequence: *ack_seq,
+                control: &ack_view,
+                duplicate: false,
+                history_preserved: false,
+            })
+            .map_err(StreamError::Json)?;
+            sink.send_msg(cx, Message::Text(text)).await?;
+        }
+        Ok::<(), StreamError>(())
+    })
+    .await
+    .map_err(|_| StreamError::Backpressure)?
 }
 
 async fn require_stream_session(
@@ -755,13 +2135,14 @@ async fn require_stream_session(
     }
     let auth = Arc::clone(auth);
     let context = context.clone();
-    tokio::task::spawn_blocking(move || auth.require_session(&context, unix_ms()))
+    spawn_blocking(move || auth.require_session(&context, unix_ms()))
         .await
-        .map_err(|_| StreamError::SessionUnavailable)?
         .map_err(|_| StreamError::SessionUnavailable)
 }
 
-async fn send_sink_resync<S>(
+#[allow(clippy::too_many_arguments)]
+async fn send_sink_resync<S: WsSink>(
+    cx: &Cx,
     sender: &mut S,
     control: &mut TmuxControl,
     control_view: &TerminalControlView,
@@ -769,19 +2150,16 @@ async fn send_sink_resync<S>(
     journal: Option<&AsyncJournal>,
     auth: &Arc<HttpAuth>,
     context: &SessionContext,
-) -> Result<TerminalGeometry, StreamError>
-where
-    S: futures_util::Sink<Message> + Unpin,
-    S::Error: fmt::Debug,
-{
+) -> Result<(TerminalGeometry, bool), StreamError> {
     // Assert the writer grid before capturing so the replay is taken at the
     // size the browser will display; resizing after the capture would force a
     // second layout-change resync.
     control
-        .set_writer_mode(control_view.mine, viewport_geometry)
+        .set_writer_mode(cx, control_view.mine, viewport_geometry)
         .await?;
-    let replay = control.initial_replay().await?;
+    let replay = control.initial_replay(cx).await?;
     let geometry = replay.geometry;
+    let alternate = replay.alternate;
     if let Some(active_journal) = journal {
         active_journal
             .enqueue(&replay.bytes, Some((geometry.cols, geometry.rows)))
@@ -789,6 +2167,7 @@ where
     }
     require_stream_session(auth, context).await?;
     send_sink_json_authed(
+        cx,
         sender,
         &ResetEvent {
             r#type: "reset",
@@ -798,8 +2177,16 @@ where
         context,
     )
     .await?;
-    send_sink_message_authed(sender, Message::Binary(replay.bytes.into()), auth, context).await?;
+    send_sink_message_authed(
+        cx,
+        sender,
+        Message::Binary(Bytes::from(replay.bytes)),
+        auth,
+        context,
+    )
+    .await?;
     send_sink_json_authed(
+        cx,
         sender,
         &ResyncedEvent {
             r#type: "resynced",
@@ -810,7 +2197,7 @@ where
         context,
     )
     .await?;
-    Ok(geometry)
+    Ok((geometry, alternate))
 }
 
 fn error_code(error: &StreamError) -> &'static str {
@@ -830,12 +2217,15 @@ fn error_code(error: &StreamError) -> &'static str {
     }
 }
 
-async fn receive_hello(socket: &mut WebSocket) -> Result<(TerminalGeometry, bool), StreamError> {
-    let message = timeout(HELLO_TIMEOUT, socket.recv())
+async fn receive_hello(
+    cx: &Cx,
+    socket: &mut ServerWebSocket<TcpStream>,
+) -> Result<(TerminalGeometry, bool, bool), StreamError> {
+    let message = timeout(wall_now(), HELLO_TIMEOUT, socket.recv(cx))
         .await
         .map_err(|_| StreamError::Timeout("client hello"))?
-        .ok_or(StreamError::ControlClosed)?
-        .map_err(|_| StreamError::ControlClosed)?;
+        .map_err(|_| StreamError::ControlClosed)?
+        .ok_or(StreamError::ControlClosed)?;
     let Message::Text(text) = message else {
         return Err(StreamError::ClientProtocol(
             "first frame must be hello JSON",
@@ -844,12 +2234,18 @@ async fn receive_hello(socket: &mut WebSocket) -> Result<(TerminalGeometry, bool
     if text.len() > MAX_CLIENT_TEXT_BYTES {
         return Err(StreamError::ClientProtocol("hello is too large"));
     }
-    let ClientEvent::Hello { cols, rows, warm } = serde_json::from_str(text.as_str())? else {
+    let ClientEvent::Hello {
+        cols,
+        rows,
+        warm,
+        flow,
+    } = serde_json::from_str(text.as_str())?
+    else {
         return Err(StreamError::ClientProtocol(
             "first frame must be hello JSON",
         ));
     };
-    Ok((TerminalGeometry::new(cols, rows)?, warm))
+    Ok((TerminalGeometry::new(cols, rows)?, warm, flow))
 }
 
 fn validate_geometry(columns: u16, rows: u16) -> Result<(), StreamError> {
@@ -951,24 +2347,23 @@ fn mouse_packet(bytes: &[u8]) -> Option<(u32, usize)> {
     let encoded = bytes
         .strip_prefix(b"\x1b[<")
         .and_then(|value| value.strip_suffix(b"M"))?;
-    let fields = encoded.split(|byte| *byte == b';').collect::<Vec<_>>();
-    if fields.len() != 3
-        || fields.iter().any(|field| {
-            field.is_empty() || field.len() > 6 || !field.iter().all(u8::is_ascii_digit)
-        })
-    {
+    let mut iter = encoded.split(|byte| *byte == b';');
+    let f0 = iter.next()?;
+    let f1 = iter.next()?;
+    let f2 = iter.next()?;
+    if iter.next().is_some() {
         return None;
     }
-    let values = fields
-        .iter()
-        .map(|field| {
-            std::str::from_utf8(field)
-                .ok()
-                .and_then(|field| field.parse::<u32>().ok())
-        })
-        .collect::<Option<Vec<_>>>();
+    for field in [f0, f1, f2] {
+        if field.is_empty() || field.len() > 6 || !field.iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+    }
+    let button = std::str::from_utf8(f0).ok()?.parse::<u32>().ok()?;
+    let _x = std::str::from_utf8(f1).ok()?.parse::<u32>().ok()?;
+    let _y = std::str::from_utf8(f2).ok()?.parse::<u32>().ok()?;
     // SGR pixel coordinates are zero based, unlike cell coordinates.
-    values.map(|value| (value[0], bytes.len()))
+    Some((button, bytes.len()))
 }
 
 fn application_scroll_key(bytes: &[u8]) -> Option<(&'static str, usize)> {
@@ -1018,77 +2413,86 @@ fn mouse_wheel_command(pane_id: &str, bytes: &[u8]) -> Result<String, StreamErro
     Ok(format!("if-shell -F -t {pane_id} '{format}' '{input}'"))
 }
 
-async fn send_json(socket: &mut WebSocket, value: &impl Serialize) -> Result<(), StreamError> {
+async fn send_json<S: WsSink>(
+    cx: &Cx,
+    socket: &mut S,
+    value: &impl Serialize,
+) -> Result<(), StreamError> {
     let text = serde_json::to_string(value)?;
-    send_message(socket, Message::Text(text.into())).await
+    send_message(cx, socket, Message::Text(text)).await
 }
 
-async fn send_message(socket: &mut WebSocket, message: Message) -> Result<(), StreamError> {
-    timeout(WEBSOCKET_SEND_TIMEOUT, socket.send(message))
-        .await
-        .map_err(|_| StreamError::Backpressure)?
-        .map_err(|_| StreamError::ControlClosed)
+async fn send_message<S: WsSink>(
+    cx: &Cx,
+    socket: &mut S,
+    message: Message,
+) -> Result<(), StreamError> {
+    timeout(
+        wall_now(),
+        WEBSOCKET_SEND_TIMEOUT,
+        socket.send_msg(cx, message),
+    )
+    .await
+    .map_err(|_| StreamError::Backpressure)?
 }
 
-async fn send_sink_json<S>(sink: &mut S, value: &impl Serialize) -> Result<(), StreamError>
-where
-    S: futures_util::Sink<Message> + Unpin,
-    S::Error: fmt::Debug,
-{
+async fn send_sink_json<S: WsSink>(
+    cx: &Cx,
+    sink: &mut S,
+    value: &impl Serialize,
+) -> Result<(), StreamError> {
     let text = serde_json::to_string(value)?;
-    send_sink_message(sink, Message::Text(text.into())).await
+    send_sink_message(cx, sink, Message::Text(text)).await
 }
 
-async fn send_sink_message<S>(sink: &mut S, message: Message) -> Result<(), StreamError>
-where
-    S: futures_util::Sink<Message> + Unpin,
-    S::Error: fmt::Debug,
-{
-    timeout(WEBSOCKET_SEND_TIMEOUT, sink.send(message))
-        .await
-        .map_err(|_| StreamError::Backpressure)?
-        .map_err(|_| StreamError::ControlClosed)
+async fn send_sink_message<S: WsSink>(
+    cx: &Cx,
+    sink: &mut S,
+    message: Message,
+) -> Result<(), StreamError> {
+    timeout(
+        wall_now(),
+        WEBSOCKET_SEND_TIMEOUT,
+        sink.send_msg(cx, message),
+    )
+    .await
+    .map_err(|_| StreamError::Backpressure)?
 }
 
-async fn send_sink_json_authed<S>(
+async fn send_sink_json_authed<S: WsSink>(
+    cx: &Cx,
     sink: &mut S,
     value: &impl Serialize,
     auth: &Arc<HttpAuth>,
     context: &SessionContext,
-) -> Result<(), StreamError>
-where
-    S: futures_util::Sink<Message> + Unpin,
-    S::Error: fmt::Debug,
-{
+) -> Result<(), StreamError> {
     let text = serde_json::to_string(value)?;
-    send_sink_message_authed(sink, Message::Text(text.into()), auth, context).await
+    send_sink_message_authed(cx, sink, Message::Text(text), auth, context).await
 }
 
-async fn send_sink_message_authed<S>(
+async fn send_sink_message_authed<S: WsSink>(
+    cx: &Cx,
     sink: &mut S,
     message: Message,
     auth: &Arc<HttpAuth>,
     context: &SessionContext,
-) -> Result<(), StreamError>
-where
-    S: futures_util::Sink<Message> + Unpin,
-    S::Error: fmt::Debug,
-{
-    send_sink_message_checked(sink, message, || require_stream_session(auth, context)).await
+) -> Result<(), StreamError> {
+    send_sink_message_checked(cx, sink, message, || require_stream_session(auth, context)).await
 }
 
 async fn send_sink_message_checked<S, F, Fut>(
+    cx: &Cx,
     sink: &mut S,
     message: Message,
     check_session: F,
 ) -> Result<(), StreamError>
 where
-    S: futures_util::Sink<Message> + Unpin,
-    S::Error: fmt::Debug,
+    S: WsSink,
     F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = Result<(), StreamError>>,
+    Fut: Future<Output = Result<(), StreamError>>,
 {
     send_sink_message_with_intervals(
+        cx,
         sink,
         message,
         WEBSOCKET_SEND_TIMEOUT,
@@ -1099,6 +2503,7 @@ where
 }
 
 async fn send_sink_message_with_intervals<S, F, Fut>(
+    cx: &Cx,
     sink: &mut S,
     message: Message,
     send_timeout: Duration,
@@ -1106,32 +2511,150 @@ async fn send_sink_message_with_intervals<S, F, Fut>(
     mut check_session: F,
 ) -> Result<(), StreamError>
 where
-    S: futures_util::Sink<Message> + Unpin,
-    S::Error: fmt::Debug,
+    S: WsSink,
     F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = Result<(), StreamError>>,
+    Fut: Future<Output = Result<(), StreamError>>,
 {
-    let send_fut = sink.send(message);
-    tokio::pin!(send_fut);
-    let send_deadline = tokio::time::sleep(send_timeout);
-    tokio::pin!(send_deadline);
-    let mut session_check = interval(check_interval);
+    let mut send_fut = pin!(sink.send_msg(cx, message));
+    if let Some(result) = std::future::poll_fn(|task_cx| match send_fut.as_mut().poll(task_cx) {
+        Poll::Ready(res) => Poll::Ready(Some(res)),
+        Poll::Pending => Poll::Ready(None),
+    })
+    .await
+    {
+        return result;
+    }
+    let mut send_deadline = pin!(sleep(wall_now(), send_timeout));
+    let mut session_check = interval(wall_now(), check_interval);
     session_check.set_missed_tick_behavior(MissedTickBehavior::Delay);
     // Consume the initial immediate tick; subsequent ticks fire every check_interval while blocked.
-    session_check.tick().await;
+    let _ = session_check.tick_async(cx).await;
     loop {
-        tokio::select! {
-            biased;
-            _ = session_check.tick() => {
+        match select3_biased(
+            session_check.tick_async(cx),
+            send_deadline.as_mut(),
+            send_fut.as_mut(),
+        )
+        .await
+        {
+            Select3::First(_) => {
                 check_session().await?;
             }
-            _ = &mut send_deadline => {
+            Select3::Second(()) => {
                 return Err(StreamError::Backpressure);
             }
-            result = &mut send_fut => {
-                return result.map_err(|_| StreamError::ControlClosed);
+            Select3::Third(result) => {
+                return result;
             }
         }
+    }
+}
+
+struct InputControl {
+    request_tx: mpsc::Sender<CommandRequest>,
+    shutdown_tx: Option<oneshot::Sender<()>>,
+    actor: JoinHandle<()>,
+    command_timeout: Duration,
+}
+
+impl InputControl {
+    async fn spawn(
+        cx: &Cx,
+        runtime: RuntimeHandle,
+        tmux_executable: Arc<PathBuf>,
+        target: String,
+        pane_id: String,
+        command_timeout: Duration,
+    ) -> Result<Self, StreamError> {
+        let mut command = crate::tmux_runtime::command(tmux_executable.as_ref()).await?;
+        command
+            .arg(CONTROL_MODE_ARGUMENT)
+            .arg("attach-session")
+            .arg("-f")
+            .arg(CONTROL_FLAGS_INPUT)
+            .arg("-t")
+            .arg(target.as_str())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        let mut child = command.spawn().map_err(process_stream_error)?;
+        let stdin = child
+            .stdin()
+            .ok_or(StreamError::ControlProtocol("tmux input stdin unavailable"))?;
+        let stdout = child.stdout().ok_or(StreamError::ControlProtocol(
+            "tmux input stdout unavailable",
+        ))?;
+        let (request_tx, request_rx) = mpsc::channel(CONTROL_REQUEST_CAPACITY);
+        let (output_tx, _output_rx) = mpsc::unbounded_channel();
+        let output = OutputQueue {
+            tx: output_tx,
+            pending_bytes: Arc::new(AtomicUsize::new(0)),
+        };
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let (ready_tx, mut ready_rx) = oneshot::channel();
+        let actor_cx = cx.clone();
+        let actor = runtime.spawn(async move {
+            let _result = control_actor(ControlActorContext {
+                cx: actor_cx,
+                child,
+                stdin,
+                stdout,
+                request_rx,
+                output,
+                shutdown_rx,
+                ready_tx,
+                pane_id,
+                ignore_notifications: true,
+            })
+            .await;
+        });
+        timeout(wall_now(), command_timeout, ready_rx.recv(cx))
+            .await
+            .map_err(|_| StreamError::Timeout("tmux input control greeting"))?
+            .map_err(|_| StreamError::ControlClosed)??;
+        Ok(Self {
+            request_tx,
+            shutdown_tx: Some(shutdown_tx),
+            actor,
+            command_timeout,
+        })
+    }
+
+    async fn command(&self, cx: &Cx, command: String) -> Result<ControlReply, StreamError> {
+        if command.is_empty()
+            || command.len() > MAX_CONTROL_COMMAND_BYTES
+            || command.contains(['\n', '\r', '\0'])
+        {
+            return Err(StreamError::ControlProtocol("invalid control command"));
+        }
+        let (reply_tx, mut reply_rx) = oneshot::channel();
+        self.request_tx
+            .send(
+                cx,
+                CommandRequest {
+                    command,
+                    blocks: 1,
+                    barrier: None,
+                    reply: reply_tx,
+                },
+            )
+            .await
+            .map_err(|_| StreamError::ControlClosed)?;
+        let mut replies = timeout(wall_now(), self.command_timeout, reply_rx.recv(cx))
+            .await
+            .map_err(|_| StreamError::Timeout("tmux input control command"))?
+            .map_err(|_| StreamError::ControlClosed)??;
+        replies
+            .pop()
+            .ok_or(StreamError::ControlProtocol("tmux reply was empty"))
+    }
+
+    async fn shutdown(&mut self) {
+        if let Some(shutdown) = self.shutdown_tx.take() {
+            let _result = shutdown.send_blocking(());
+        }
+        let _result = timeout(wall_now(), Duration::from_secs(2), &mut self.actor).await;
     }
 }
 
@@ -1142,7 +2665,10 @@ struct TmuxControl {
     deferred: Option<ControlNotification>,
     next_barrier: u64,
     shutdown_tx: Option<oneshot::Sender<()>>,
-    actor: tokio::task::JoinHandle<()>,
+    actor: JoinHandle<()>,
+    input_spawn_ctx: Option<(RuntimeHandle, Arc<PathBuf>)>,
+    input_spawn_attempts: u8,
+    input_control: Option<InputControl>,
     command_timeout: Duration,
     pane_id: String,
     target: String,
@@ -1210,6 +2736,8 @@ fn notification_cost(notification: &ControlNotification) -> usize {
 
 impl TmuxControl {
     async fn spawn(
+        cx: &Cx,
+        runtime: RuntimeHandle,
         tmux_executable: Arc<PathBuf>,
         target: String,
         known_pane_id: Option<String>,
@@ -1218,8 +2746,15 @@ impl TmuxControl {
         validate_tmux_target(target.as_str())?;
         let pane_id = match known_pane_id.filter(|id| validate_tmux_pane_id(id.as_str()).is_ok()) {
             Some(id) => id,
-            None => resolve_pane_id(tmux_executable.as_ref(), target.as_str(), command_timeout)
-                .await?,
+            None => {
+                resolve_pane_id(
+                    cx,
+                    tmux_executable.as_ref(),
+                    target.as_str(),
+                    command_timeout,
+                )
+                .await?
+            }
         };
         let mut command = crate::tmux_runtime::command(tmux_executable.as_ref()).await?;
         command
@@ -1233,14 +2768,12 @@ impl TmuxControl {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true);
-        let mut child = command.spawn()?;
+        let mut child = command.spawn().map_err(process_stream_error)?;
         let stdin = child
-            .stdin
-            .take()
+            .stdin()
             .ok_or(StreamError::ControlProtocol("tmux stdin unavailable"))?;
         let stdout = child
-            .stdout
-            .take()
+            .stdout()
             .ok_or(StreamError::ControlProtocol("tmux stdout unavailable"))?;
         let (request_tx, request_rx) = mpsc::channel(CONTROL_REQUEST_CAPACITY);
         let (output_tx, output_rx) = mpsc::unbounded_channel();
@@ -1250,10 +2783,13 @@ impl TmuxControl {
             pending_bytes: Arc::clone(&pending_output),
         };
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
-        let (ready_tx, ready_rx) = oneshot::channel();
+        let (ready_tx, mut ready_rx) = oneshot::channel();
         let actor_pane = pane_id.clone();
-        let actor = tokio::spawn(async move {
+        let actor_cx = cx.clone();
+        let input_spawn_ctx = Some((runtime.clone(), Arc::clone(&tmux_executable)));
+        let actor = runtime.spawn(async move {
             let _result = control_actor(ControlActorContext {
+                cx: actor_cx,
                 child,
                 stdin,
                 stdout,
@@ -1262,10 +2798,11 @@ impl TmuxControl {
                 shutdown_rx,
                 ready_tx,
                 pane_id: actor_pane,
+                ignore_notifications: false,
             })
             .await;
         });
-        timeout(command_timeout, ready_rx)
+        timeout(wall_now(), command_timeout, ready_rx.recv(cx))
             .await
             .map_err(|_| StreamError::Timeout("tmux control greeting"))?
             .map_err(|_| StreamError::ControlClosed)??;
@@ -1277,10 +2814,45 @@ impl TmuxControl {
             next_barrier: 0,
             shutdown_tx: Some(shutdown_tx),
             actor,
+            input_spawn_ctx,
+            input_spawn_attempts: 0,
+            input_control: None,
             command_timeout,
             pane_id,
             target,
         })
+    }
+
+    fn command_timeout_deadline(&self) -> Time {
+        wall_now().saturating_add_nanos(
+            u64::try_from(self.command_timeout.as_nanos()).unwrap_or(u64::MAX),
+        )
+    }
+
+    async fn ensure_input_control(&mut self, cx: &Cx) {
+        if self.input_control.is_some()
+            || self.input_spawn_attempts >= MAX_INPUT_CONTROL_SPAWN_ATTEMPTS
+        {
+            return;
+        }
+        let Some((runtime, tmux_executable)) = self.input_spawn_ctx.clone() else {
+            return;
+        };
+        self.input_spawn_attempts = self.input_spawn_attempts.saturating_add(1);
+        let spawn_timeout = self.command_timeout.min(INPUT_CONTROL_SPAWN_TIMEOUT);
+        if let Ok(input) = InputControl::spawn(
+            cx,
+            runtime,
+            tmux_executable,
+            self.target.clone(),
+            self.pane_id.clone(),
+            spawn_timeout,
+        )
+        .await
+        {
+            self.input_control = Some(input);
+            self.input_spawn_ctx = None;
+        }
     }
 
     fn dequeued(&self, notification: ControlNotification) -> ControlNotification {
@@ -1289,11 +2861,11 @@ impl TmuxControl {
         notification
     }
 
-    async fn notification(&mut self) -> Option<ControlNotification> {
+    async fn notification(&mut self, cx: &Cx) -> Option<ControlNotification> {
         if let Some(notification) = self.deferred.take() {
             return Some(notification);
         }
-        let notification = self.output_rx.recv().await?;
+        let notification = self.output_rx.recv(cx).await.ok()?;
         Some(self.dequeued(notification))
     }
 
@@ -1305,13 +2877,22 @@ impl TmuxControl {
         Some(self.dequeued(notification))
     }
 
-    /// Append output that is already queued to one bounded browser frame.
+    fn has_deferred_non_output(&self) -> bool {
+        matches!(
+            self.deferred,
+            Some(ControlNotification::LayoutChanged | ControlNotification::ReplayBarrier(_))
+        )
+    }
+
+    /// Append output that is already queued directly into the reusable buffer,
+    /// bounded by `max_bytes` (clamped to `MAX_OUTPUT_FRAME_BYTES`).
     /// The first non-output notification is deferred, preserving order.
-    fn coalesce_output(&mut self, mut output: Vec<u8>) -> Vec<u8> {
-        while output.len() < MAX_OUTPUT_FRAME_BYTES {
+    fn coalesce_output_into(&mut self, output: &mut Vec<u8>, max_bytes: usize) {
+        let limit = max_bytes.min(MAX_OUTPUT_FRAME_BYTES);
+        while output.len() < limit {
             match self.try_notification() {
                 Some(ControlNotification::Output(next))
-                    if output.len().saturating_add(next.len()) <= MAX_OUTPUT_FRAME_BYTES =>
+                    if output.len().saturating_add(next.len()) <= limit =>
                 {
                     output.extend_from_slice(&next);
                 }
@@ -1322,6 +2903,11 @@ impl TmuxControl {
                 None => break,
             }
         }
+    }
+
+    #[allow(dead_code)]
+    fn coalesce_output(&mut self, mut output: Vec<u8>) -> Vec<u8> {
+        self.coalesce_output_into(&mut output, MAX_OUTPUT_FRAME_BYTES);
         output
     }
 
@@ -1338,19 +2924,20 @@ impl TmuxControl {
         ))
     }
 
-    async fn command(&self, command: String) -> Result<ControlReply, StreamError> {
-        self.command_blocks(command, 1, None)
+    async fn command(&self, cx: &Cx, command: String) -> Result<ControlReply, StreamError> {
+        self.command_blocks(cx, command, 1, None)
             .await?
             .pop()
             .ok_or(StreamError::ControlProtocol("tmux reply was empty"))
     }
 
-    async fn command_blocks(
+    async fn begin_command_blocks(
         &self,
+        cx: &Cx,
         command: String,
         blocks: usize,
         barrier: Option<u64>,
-    ) -> Result<Vec<ControlReply>, StreamError> {
+    ) -> Result<oneshot::Receiver<Result<Vec<ControlReply>, StreamError>>, StreamError> {
         if command.is_empty()
             || command.len() > MAX_CONTROL_COMMAND_BYTES
             || command.contains(['\n', '\r', '\0'])
@@ -1360,15 +2947,31 @@ impl TmuxControl {
         }
         let (reply_tx, reply_rx) = oneshot::channel();
         self.request_tx
-            .send(CommandRequest {
-                command,
-                blocks,
-                barrier,
-                reply: reply_tx,
-            })
+            .send(
+                cx,
+                CommandRequest {
+                    command,
+                    blocks,
+                    barrier,
+                    reply: reply_tx,
+                },
+            )
             .await
             .map_err(|_| StreamError::ControlClosed)?;
-        let replies = timeout(self.command_timeout, reply_rx)
+        Ok(reply_rx)
+    }
+
+    async fn command_blocks(
+        &self,
+        cx: &Cx,
+        command: String,
+        blocks: usize,
+        barrier: Option<u64>,
+    ) -> Result<Vec<ControlReply>, StreamError> {
+        let mut reply_rx = self
+            .begin_command_blocks(cx, command, blocks, barrier)
+            .await?;
+        let replies = timeout(wall_now(), self.command_timeout, reply_rx.recv(cx))
             .await
             .map_err(|_| StreamError::Timeout("tmux control command"))?
             .map_err(|_| StreamError::ControlClosed)??;
@@ -1380,8 +2983,28 @@ impl TmuxControl {
         Ok(replies)
     }
 
+    async fn begin_pause_output(
+        &self,
+        cx: &Cx,
+    ) -> Result<oneshot::Receiver<Result<Vec<ControlReply>, StreamError>>, StreamError> {
+        self.begin_command_blocks(
+            cx,
+            refresh_pane_action(self.pane_id.as_str(), "pause")?,
+            1,
+            None,
+        )
+        .await
+    }
+
+    async fn pause_output(&self, cx: &Cx) -> Result<(), StreamError> {
+        self.command(cx, refresh_pane_action(self.pane_id.as_str(), "pause")?)
+            .await?;
+        Ok(())
+    }
+
     async fn set_writer_mode(
         &self,
+        cx: &Cx,
         writer: bool,
         geometry: TerminalGeometry,
     ) -> Result<(), StreamError> {
@@ -1390,24 +3013,49 @@ impl TmuxControl {
         } else {
             CONTROL_FLAGS_VIEWER
         };
-        self.command(format!(
-            "refresh-client -f {flags} -C {}x{}",
-            geometry.cols, geometry.rows
-        ))
+        self.command(
+            cx,
+            format!(
+                "refresh-client -f {flags} -C {}x{}",
+                geometry.cols, geometry.rows
+            ),
+        )
         .await?;
         Ok(())
+    }
+
+    async fn input_command(
+        &mut self,
+        cx: &Cx,
+        command: String,
+    ) -> Result<ControlReply, StreamError> {
+        if let Some(input) = self.input_control.as_ref() {
+            match input.command(cx, command.clone()).await {
+                Ok(reply) => return Ok(reply),
+                Err(StreamError::ControlClosed | StreamError::Io(_) | StreamError::Timeout(_)) => {
+                    if let Some(mut dead) = self.input_control.take() {
+                        dead.shutdown().await;
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        self.command(cx, command).await
     }
 
     // Fullscreen Codex clears its own conversation on Ctrl+L. The alternate
     // buffer has no browser scrollback from which to recover it. Query the
     // current pane only for this key, after authorization, so switching back
     // to a shell or a different TUI immediately restores normal delivery.
-    async fn handle_ctrl_l(&self) -> Result<bool, StreamError> {
+    async fn handle_ctrl_l(&mut self, cx: &Cx) -> Result<bool, StreamError> {
         let reply = self
-            .command(format!(
-                "display-message -p -t {} '#{{?alternate_on,#{{pane_pid}},0}}'",
-                self.pane_id
-            ))
+            .input_command(
+                cx,
+                format!(
+                    "display-message -p -t {} '#{{?alternate_on,#{{pane_pid}},0}}'",
+                    self.pane_id
+                ),
+            )
             .await?;
         let pid = reply
             .lines
@@ -1415,18 +3063,14 @@ impl TmuxControl {
             .and_then(|line| std::str::from_utf8(line).ok())
             .and_then(|value| value.parse::<u32>().ok())
             .unwrap_or_default();
-        if pid != 0
-            && tokio::task::spawn_blocking(move || foreground_codex(pid))
-                .await
-                .unwrap_or(false)
-        {
+        if pid != 0 && spawn_blocking(move || foreground_codex(pid)).await {
             return Ok(true);
         }
-        self.send_input(CTRL_L).await?;
+        self.send_input(cx, CTRL_L).await?;
         Ok(false)
     }
 
-    async fn send_input(&self, bytes: &[u8]) -> Result<(), StreamError> {
+    async fn send_input(&mut self, cx: &Cx, bytes: &[u8]) -> Result<(), StreamError> {
         if bytes.is_empty() || bytes.len() > MAX_TERMINAL_INPUT_BYTES {
             return Err(StreamError::ClientProtocol(
                 "terminal input size is outside bounds",
@@ -1439,20 +3083,23 @@ impl TmuxControl {
                 write!(&mut command, " {byte:02x}")
                     .map_err(|_| StreamError::ControlProtocol("input encoding failed"))?;
             }
-            self.command(command).await?;
+            self.input_command(cx, command).await?;
         }
         Ok(())
     }
 
-    async fn send_mouse_wheel(&self, bytes: &[u8]) -> Result<(), StreamError> {
-        self.command(mouse_wheel_command(self.pane_id.as_str(), bytes)?)
+    async fn send_mouse_wheel(&mut self, cx: &Cx, bytes: &[u8]) -> Result<(), StreamError> {
+        self.input_command(cx, mouse_wheel_command(self.pane_id.as_str(), bytes)?)
             .await?;
         Ok(())
     }
 
-    async fn send_application_scroll(&self, bytes: &[u8]) -> Result<(), StreamError> {
-        self.command(application_scroll_command(self.pane_id.as_str(), bytes)?)
-            .await?;
+    async fn send_application_scroll(&mut self, cx: &Cx, bytes: &[u8]) -> Result<(), StreamError> {
+        self.input_command(
+            cx,
+            application_scroll_command(self.pane_id.as_str(), bytes)?,
+        )
+        .await?;
         Ok(())
     }
 
@@ -1460,8 +3107,8 @@ impl TmuxControl {
         format!("list-panes -t {} -F '{}'", self.target, PANE_STATE_FORMAT)
     }
 
-    async fn current_state(&self) -> Result<PaneState, StreamError> {
-        let state_reply = self.command(self.state_command()).await?;
+    async fn current_state(&self, cx: &Cx) -> Result<PaneState, StreamError> {
+        let state_reply = self.command(cx, self.state_command()).await?;
         self.select_state(state_reply.lines.as_slice())
     }
 
@@ -1480,8 +3127,8 @@ impl TmuxControl {
         ))
     }
 
-    async fn current_geometry(&self) -> Result<TerminalGeometry, StreamError> {
-        Ok(self.current_state().await?.geometry)
+    async fn current_geometry(&self, cx: &Cx) -> Result<TerminalGeometry, StreamError> {
+        Ok(self.current_state(cx).await?.geometry)
     }
 
     /// Capture a replay without an output gap.
@@ -1492,7 +3139,7 @@ impl TmuxControl {
     /// but before output resumes (those bytes were previously discarded by
     /// the pause). Output queued before the pause is already part of the
     /// capture and is discarded up to the replay barrier.
-    async fn initial_replay(&mut self) -> Result<ReplaySnapshot, StreamError> {
+    async fn initial_replay(&mut self, cx: &Cx) -> Result<ReplaySnapshot, StreamError> {
         let requested_history = initial_replay_history_lines(
             u32::try_from(MAX_INITIAL_REPLAY_HISTORY_LINES).unwrap_or(u32::MAX),
             MAX_COLUMNS,
@@ -1511,7 +3158,7 @@ impl TmuxControl {
         ];
         let count = commands.len();
         let mut replies = self
-            .command_blocks(commands.join(" ; "), count, Some(barrier))
+            .command_blocks(cx, commands.join(" ; "), count, Some(barrier))
             .await?;
         self.discard_until_barrier(barrier)?;
         let visible = std::mem::take(&mut replies[count - 2].lines);
@@ -1523,19 +3170,90 @@ impl TmuxControl {
             history.drain(..history.len() - history_bound);
         }
         let bytes = build_replay(&state, geometry.rows, history, visible)?;
-        Ok(ReplaySnapshot { geometry, bytes })
+        Ok(ReplaySnapshot {
+            geometry,
+            alternate: state.alternate,
+            bytes,
+        })
+    }
+
+    /// Enqueues a zero-flicker visible-only repaint for alternate-screen TUIs
+    /// without blocking the stream task's input/ACK path.
+    async fn begin_fast_visible_repaint(
+        &mut self,
+        cx: &Cx,
+    ) -> Result<
+        (
+            u64,
+            oneshot::Receiver<Result<Vec<ControlReply>, StreamError>>,
+        ),
+        StreamError,
+    > {
+        self.next_barrier = self.next_barrier.wrapping_add(1);
+        let barrier = self.next_barrier;
+        let commands = [
+            refresh_pane_action(self.pane_id.as_str(), "pause")?,
+            self.state_command(),
+            format!("capture-pane -epq -t {} -N", self.pane_id),
+            refresh_pane_action(self.pane_id.as_str(), "continue")?,
+        ];
+        let rx = self
+            .begin_command_blocks(cx, commands.join(" ; "), commands.len(), Some(barrier))
+            .await?;
+        Ok((barrier, rx))
+    }
+
+    /// Completes a queued `begin_fast_visible_repaint` reply. Returns `None`
+    /// when the pane left the alternate screen or changed geometry so the
+    /// caller falls back to a full resync.
+    fn finish_fast_visible_repaint(
+        &mut self,
+        barrier: u64,
+        barrier_seen: bool,
+        mut replies: Vec<ControlReply>,
+        expected_geometry: TerminalGeometry,
+    ) -> Result<Option<Vec<u8>>, StreamError> {
+        if replies.len() != 4 {
+            return Err(StreamError::ControlProtocol(
+                "tmux reply block count changed",
+            ));
+        }
+        if !barrier_seen {
+            self.discard_until_barrier(barrier)?;
+        }
+        let state = self.select_state(replies[1].lines.as_slice())?;
+        if !state.alternate || state.geometry != expected_geometry {
+            return Ok(None);
+        }
+        let visible = std::mem::take(&mut replies[2].lines);
+        let bytes = build_visible_repaint(&state, state.geometry.rows, visible)?;
+        Ok(Some(bytes))
     }
 
     async fn shutdown(&mut self) {
-        if let Some(shutdown) = self.shutdown_tx.take() {
-            let _result = shutdown.send(());
+        if let Some(mut input) = self.input_control.take() {
+            let main_shutdown = async {
+                if let Some(shutdown) = self.shutdown_tx.take() {
+                    let _result = shutdown.send_blocking(());
+                }
+                let _result = timeout(wall_now(), Duration::from_secs(2), &mut self.actor).await;
+            };
+            let _ = join2(main_shutdown, input.shutdown()).await;
+            return;
         }
-        let _result = timeout(Duration::from_secs(2), &mut self.actor).await;
-        self.actor.abort();
+        if let Some(shutdown) = self.shutdown_tx.take() {
+            let _result = shutdown.send_blocking(());
+        }
+        let _result = timeout(wall_now(), Duration::from_secs(2), &mut self.actor).await;
     }
 }
 
+fn process_stream_error(error: asupersync::process::ProcessError) -> StreamError {
+    StreamError::Io(std::io::Error::other(error.to_string()))
+}
+
 async fn resolve_pane_id(
+    cx: &Cx,
     tmux_executable: &Path,
     target: &str,
     command_timeout: Duration,
@@ -1548,9 +3266,10 @@ async fn resolve_pane_id(
         .arg(target)
         .arg("#{pane_id}")
         .kill_on_drop(true);
-    let output = timeout(command_timeout, command.output())
+    let output = timeout(wall_now(), command_timeout, command.output_async(cx))
         .await
-        .map_err(|_| StreamError::Timeout("pane identity"))??;
+        .map_err(|_| StreamError::Timeout("pane identity"))?
+        .map_err(process_stream_error)?;
     if !output.status.success() {
         return Err(StreamError::Tmux(bounded_lossy(&output.stderr)));
     }
@@ -1560,6 +3279,7 @@ async fn resolve_pane_id(
 }
 
 struct ControlActorContext {
+    cx: Cx,
     child: Child,
     stdin: ChildStdin,
     stdout: ChildStdout,
@@ -1568,10 +3288,12 @@ struct ControlActorContext {
     shutdown_rx: oneshot::Receiver<()>,
     ready_tx: oneshot::Sender<Result<(), StreamError>>,
     pane_id: String,
+    ignore_notifications: bool,
 }
 
 async fn control_actor(context: ControlActorContext) -> Result<(), StreamError> {
     let ControlActorContext {
+        cx,
         mut child,
         mut stdin,
         stdout,
@@ -1580,6 +3302,7 @@ async fn control_actor(context: ControlActorContext) -> Result<(), StreamError> 
         mut shutdown_rx,
         ready_tx,
         pane_id,
+        ignore_notifications,
     } = context;
     let mut reader = BufReader::new(stdout);
     let mut line = Vec::new();
@@ -1590,11 +3313,18 @@ async fn control_actor(context: ControlActorContext) -> Result<(), StreamError> 
     let result = loop {
         // Prioritize shutdown and interactive tmux commands (keystrokes/resize)
         // ahead of draining noisy `%output` floods so typing never stalls.
-        tokio::select! {
-            biased;
-            _ = &mut shutdown_rx => break Ok(()),
-            request = request_rx.recv() => {
-                let Some(request) = request else { break Ok(()); };
+        match select3_biased(
+            shutdown_rx.recv(&cx),
+            request_rx.recv(&cx),
+            reader.read_until(b'\n', &mut line),
+        )
+        .await
+        {
+            Select3::First(_) => break Ok(()),
+            Select3::Second(request) => {
+                let Ok(request) = request else {
+                    break Ok(());
+                };
                 pending.push_back(PendingReply {
                     reply: request.reply,
                     remaining: request.blocks,
@@ -1603,26 +3333,33 @@ async fn control_actor(context: ControlActorContext) -> Result<(), StreamError> 
                 });
                 if let Err(error) = stdin.write_all(request.command.as_bytes()).await {
                     let entry = pending.pop_back();
-                    if let Some(entry) = entry { let _result = entry.reply.send(Err(StreamError::Io(error))); }
+                    if let Some(entry) = entry {
+                        let _result = entry.reply.send_blocking(Err(StreamError::Io(error)));
+                    }
                     break Err(StreamError::ControlClosed);
                 }
                 if stdin.write_all(b"\n").await.is_err() || stdin.flush().await.is_err() {
                     break Err(StreamError::ControlClosed);
                 }
             }
-            read = reader.read_until(b'\n', &mut line) => {
+            Select3::Third(read) => {
                 let count = read?;
-                if count == 0 { break Err(StreamError::ControlClosed); }
+                if count == 0 {
+                    break Err(StreamError::ControlClosed);
+                }
                 let line_bound = if active.is_some() {
                     MAX_CONTROL_LINE_BYTES
                 } else {
                     MAX_CONTROL_NOTIFICATION_LINE_BYTES
                 };
-                if line.len() > line_bound { break Err(StreamError::ControlProtocol("control line exceeded bound")); }
+                if line.len() > line_bound {
+                    break Err(StreamError::ControlProtocol("control line exceeded bound"));
+                }
                 trim_line_ending(&mut line);
                 if let Err(error) = handle_control_line(
                     line.as_slice(),
                     &pane_id,
+                    ignore_notifications,
                     &mut greeting_pending,
                     &mut ready_tx,
                     &mut pending,
@@ -1636,18 +3373,20 @@ async fn control_actor(context: ControlActorContext) -> Result<(), StreamError> 
         }
     };
     if let Some(ready) = ready_tx.take() {
-        let _result = ready.send(Err(StreamError::ControlClosed));
+        let _result = ready.send_blocking(Err(StreamError::ControlClosed));
     }
     while let Some(entry) = pending.pop_front() {
-        let _result = entry.reply.send(Err(StreamError::ControlClosed));
+        let _result = entry.reply.send_blocking(Err(StreamError::ControlClosed));
     }
-    let _result = child.kill().await;
+    let _result = child.kill();
     result
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_control_line(
     line: &[u8],
     pane_id: &str,
+    ignore_notifications: bool,
     greeting_pending: &mut bool,
     ready_tx: &mut Option<oneshot::Sender<Result<(), StreamError>>>,
     pending: &mut VecDeque<PendingReply>,
@@ -1694,7 +3433,7 @@ fn handle_control_line(
                     .ok_or(StreamError::ControlProtocol("active block vanished"))?;
                 if block.greeting {
                     if let Some(ready) = ready_tx.take() {
-                        let _result = ready.send(Ok(()));
+                        let _result = ready.send_blocking(Ok(()));
                     }
                 } else if block.owned {
                     complete_block(pending, kind, block.lines)?;
@@ -1705,6 +3444,12 @@ fn handle_control_line(
     }
     if active.is_some() {
         append_body(active, line)?;
+        return Ok(());
+    }
+    if line.starts_with(b"%exit") {
+        return Err(StreamError::ControlClosed);
+    }
+    if ignore_notifications {
         return Ok(());
     }
     if let Some(encoded) = output_payload(line, pane_id.as_bytes())
@@ -1723,9 +3468,6 @@ fn handle_control_line(
     if line.starts_with(b"%pause ") || line.starts_with(b"%continue ") {
         return Ok(());
     }
-    if line.starts_with(b"%exit") {
-        return Err(StreamError::ControlClosed);
-    }
     Ok(())
 }
 
@@ -1743,16 +3485,16 @@ fn complete_block(
         if let Some(entry) = pending.pop_front() {
             let _result = entry
                 .reply
-                .send(Err(StreamError::Tmux(body_error(lines.as_slice()))));
+                .send_blocking(Err(StreamError::Tmux(body_error(lines.as_slice()))));
         }
         return Ok(());
     }
     entry.replies.push(ControlReply { lines });
     entry.remaining = entry.remaining.saturating_sub(1);
-    if entry.remaining == 0 {
-        if let Some(entry) = pending.pop_front() {
-            let _result = entry.reply.send(Ok(entry.replies));
-        }
+    if entry.remaining == 0
+        && let Some(entry) = pending.pop_front()
+    {
+        let _result = entry.reply.send_blocking(Ok(entry.replies));
     }
     Ok(())
 }
@@ -1963,6 +3705,55 @@ fn initial_replay_history_lines(history_size: u32, columns: u16) -> usize {
         .min(geometry_bound)
 }
 
+fn build_visible_repaint(
+    state: &PaneState,
+    rows: u16,
+    mut visible: Vec<Vec<u8>>,
+) -> Result<Vec<u8>, StreamError> {
+    let mut output = Vec::with_capacity(32 * 1024);
+    extend_bounded(
+        &mut output,
+        b"\x1b[?2026h\x1b[0m\x1b[?6l\x1b[4l\x1b[?7l\x1b[?25l\x1b[?1049h\x1b[H",
+    )?;
+    visible.truncate(usize::from(rows));
+    paint_rows(&mut output, visible.as_slice(), false)?;
+    mode(&mut output, state.keypad_cursor, b"\x1b[?1h", b"\x1b[?1l")?;
+    mode(&mut output, state.wrap, b"\x1b[?7h", b"\x1b[?7l")?;
+    mode(&mut output, state.insert, b"\x1b[4h", b"\x1b[4l")?;
+    mode(&mut output, state.origin, b"\x1b[?6h", b"\x1b[?6l")?;
+    extend_bounded(&mut output, b"\x1b[?1000l\x1b[?1002l\x1b[?1003l")?;
+    if state.mouse_all {
+        extend_bounded(&mut output, b"\x1b[?1003h")?;
+    } else if state.mouse_button {
+        extend_bounded(&mut output, b"\x1b[?1002h")?;
+    } else if state.mouse_standard {
+        extend_bounded(&mut output, b"\x1b[?1000h")?;
+    }
+    mode(&mut output, state.mouse_sgr, b"\x1b[?1006h", b"\x1b[?1006l")?;
+    mode(
+        &mut output,
+        state.bracket_paste,
+        b"\x1b[?2004h",
+        b"\x1b[?2004l",
+    )?;
+    let cursor_y = state.cursor_y.min(rows.saturating_sub(1));
+    let cursor = format!(
+        "\x1b[{};{}H",
+        u32::from(cursor_y) + 1,
+        u32::from(state.cursor_x) + 1
+    );
+    extend_bounded(&mut output, cursor.as_bytes())?;
+    extend_bounded(
+        &mut output,
+        if state.cursor_visible {
+            b"\x1b[?25h\x1b[?2026l"
+        } else {
+            b"\x1b[?25l\x1b[?2026l"
+        },
+    )?;
+    Ok(output)
+}
+
 fn build_replay(
     state: &PaneState,
     rows: u16,
@@ -2056,6 +3847,55 @@ fn paint_rows(
     Ok(())
 }
 
+/// Stack-allocated bounded SGR parameter token (eliminates per-cell heap Vecs).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct SmallParam {
+    len: u8,
+    bytes: [u8; MAX_SGR_GROUP_BYTES],
+}
+
+impl SmallParam {
+    fn from_slice(src: &[u8]) -> Option<Self> {
+        if src.len() > MAX_SGR_GROUP_BYTES {
+            return None;
+        }
+        let mut bytes = [0_u8; MAX_SGR_GROUP_BYTES];
+        bytes[..src.len()].copy_from_slice(src);
+        let len = u8::try_from(src.len()).ok()?;
+        Some(Self { len, bytes })
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        &self.bytes[..usize::from(self.len)]
+    }
+
+    fn push_byte(&mut self, byte: u8) -> bool {
+        let len = usize::from(self.len);
+        if len >= MAX_SGR_GROUP_BYTES {
+            return false;
+        }
+        self.bytes[len] = byte;
+        self.len = self.len.saturating_add(1);
+        true
+    }
+
+    fn extend_from_slice(&mut self, src: &[u8]) -> bool {
+        let len = usize::from(self.len);
+        let Some(end) = len.checked_add(src.len()) else {
+            return false;
+        };
+        if end > MAX_SGR_GROUP_BYTES {
+            return false;
+        }
+        self.bytes[len..end].copy_from_slice(src);
+        let Ok(new_len) = u8::try_from(end) else {
+            return false;
+        };
+        self.len = new_len;
+        true
+    }
+}
+
 /// SGR state reconstructed from `capture-pane -e` rows.
 ///
 /// tmux emits SGR changes relative to the previous cell of the same capture,
@@ -2064,13 +3904,13 @@ fn paint_rows(
 /// from a reset, so the style in effect at the end of the previous row has to
 /// be re-emitted; otherwise those cells lose their background (for example
 /// the space cells of a Codex popup) until the application repaints them.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 struct SgrState {
     // bold, dim, italic, underline, blink, inverse, hidden, strike, overline
-    attributes: [Option<Vec<u8>>; SGR_ATTRIBUTE_SLOTS],
-    foreground: Option<Vec<u8>>,
-    background: Option<Vec<u8>>,
-    underline_colour: Option<Vec<u8>>,
+    attributes: [Option<SmallParam>; SGR_ATTRIBUTE_SLOTS],
+    foreground: Option<SmallParam>,
+    background: Option<SmallParam>,
+    underline_colour: Option<SmallParam>,
 }
 
 impl SgrState {
@@ -2107,11 +3947,8 @@ impl SgrState {
     }
 
     fn apply(&mut self, parameters: &[u8]) {
-        let groups: Vec<&[u8]> = parameters.split(|byte| *byte == b';').collect();
-        let mut index = 0;
-        while index < groups.len() {
-            let group = groups[index];
-            index += 1;
+        let mut groups = parameters.split(|byte| *byte == b';').peekable();
+        while let Some(group) = groups.next() {
             if group.len() > MAX_SGR_GROUP_BYTES {
                 continue;
             }
@@ -2128,16 +3965,16 @@ impl SgrState {
             };
             match code {
                 0 => *self = Self::default(),
-                1 => self.attributes[Self::BOLD] = Some(group.to_vec()),
-                2 => self.attributes[Self::DIM] = Some(group.to_vec()),
-                3 => self.attributes[Self::ITALIC] = Some(group.to_vec()),
+                1 => self.attributes[Self::BOLD] = SmallParam::from_slice(group),
+                2 => self.attributes[Self::DIM] = SmallParam::from_slice(group),
+                3 => self.attributes[Self::ITALIC] = SmallParam::from_slice(group),
                 4 if group == b"4:0" => self.attributes[Self::UNDERLINE] = None,
-                4 | 21 => self.attributes[Self::UNDERLINE] = Some(group.to_vec()),
-                5 | 6 => self.attributes[Self::BLINK] = Some(group.to_vec()),
-                7 => self.attributes[Self::INVERSE] = Some(group.to_vec()),
-                8 => self.attributes[Self::HIDDEN] = Some(group.to_vec()),
-                9 => self.attributes[Self::STRIKE] = Some(group.to_vec()),
-                53 => self.attributes[Self::OVERLINE] = Some(group.to_vec()),
+                4 | 21 => self.attributes[Self::UNDERLINE] = SmallParam::from_slice(group),
+                5 | 6 => self.attributes[Self::BLINK] = SmallParam::from_slice(group),
+                7 => self.attributes[Self::INVERSE] = SmallParam::from_slice(group),
+                8 => self.attributes[Self::HIDDEN] = SmallParam::from_slice(group),
+                9 => self.attributes[Self::STRIKE] = SmallParam::from_slice(group),
+                53 => self.attributes[Self::OVERLINE] = SmallParam::from_slice(group),
                 22 => {
                     self.attributes[Self::BOLD] = None;
                     self.attributes[Self::DIM] = None;
@@ -2149,31 +3986,36 @@ impl SgrState {
                 28 => self.attributes[Self::HIDDEN] = None,
                 29 => self.attributes[Self::STRIKE] = None,
                 55 => self.attributes[Self::OVERLINE] = None,
-                30..=37 | 90..=97 => self.foreground = Some(group.to_vec()),
+                30..=37 | 90..=97 => self.foreground = SmallParam::from_slice(group),
                 39 => self.foreground = None,
-                40..=47 | 100..=107 => self.background = Some(group.to_vec()),
+                40..=47 | 100..=107 => self.background = SmallParam::from_slice(group),
                 49 => self.background = None,
                 59 => self.underline_colour = None,
                 38 | 48 | 58 => {
                     let colour = if group.contains(&b':') {
-                        group.to_vec()
+                        SmallParam::from_slice(group)
                     } else {
                         // Semicolon form consumes `5;n` or `2;r;g;b`.
-                        let extra = match groups.get(index).copied() {
+                        let extra = match groups.peek().copied() {
                             Some(b"5") => 2,
                             Some(b"2") => 4,
                             _ => 0,
                         };
-                        let end = index.saturating_add(extra).min(groups.len());
-                        let mut value = group.to_vec();
-                        for part in &groups[index..end] {
-                            value.push(b';');
-                            value.extend_from_slice(part);
+                        let mut ok = true;
+                        let mut value = SmallParam::from_slice(group);
+                        for _ in 0..extra {
+                            let Some(part) = groups.next() else {
+                                break;
+                            };
+                            if let Some(ref mut v) = value {
+                                if !v.push_byte(b';') || !v.extend_from_slice(part) {
+                                    ok = false;
+                                }
+                            }
                         }
-                        index = end;
-                        value
+                        if ok { value } else { None }
                     };
-                    if colour.len() <= MAX_SGR_GROUP_BYTES {
+                    if let Some(colour) = colour {
                         match code {
                             38 => self.foreground = Some(colour),
                             48 => self.background = Some(colour),
@@ -2187,7 +4029,8 @@ impl SgrState {
     }
 
     fn write_to(&self, output: &mut Vec<u8>) -> Result<(), StreamError> {
-        let mut sequence = Vec::new();
+        let mut stack_buf = [0_u8; 512];
+        let mut pos = 0_usize;
         for part in self
             .attributes
             .iter()
@@ -2196,15 +4039,23 @@ impl SgrState {
             .chain(self.background.iter())
             .chain(self.underline_colour.iter())
         {
-            let separator: &[u8] = if sequence.is_empty() { b"\x1b[" } else { b";" };
-            sequence.extend_from_slice(separator);
-            sequence.extend_from_slice(part);
+            let separator: &[u8] = if pos == 0 { b"\x1b[" } else { b";" };
+            let slice = part.as_slice();
+            let needed = pos + separator.len() + slice.len() + 1;
+            if needed > stack_buf.len() {
+                return Ok(());
+            }
+            stack_buf[pos..pos + separator.len()].copy_from_slice(separator);
+            pos += separator.len();
+            stack_buf[pos..pos + slice.len()].copy_from_slice(slice);
+            pos += slice.len();
         }
-        if sequence.is_empty() {
+        if pos == 0 {
             return Ok(());
         }
-        sequence.push(b'm');
-        extend_bounded(output, sequence.as_slice())
+        stack_buf[pos] = b'm';
+        pos += 1;
+        extend_bounded(output, &stack_buf[..pos])
     }
 }
 
@@ -2337,17 +4188,32 @@ fn unix_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        CONTROL_FLAGS_VIEWER, CONTROL_FLAGS_WRITER, CONTROL_MODE_ARGUMENT, ControlNotification,
-        InputKind, MAX_APPLICATION_SCROLL_PAGES, MAX_INITIAL_REPLAY_JOINED_CELLS,
-        MAX_OUTPUT_FRAME_BYTES, MAX_PENDING_OUTPUT_BYTES, OutputQueue, PANE_STATE_FORMAT,
-        PaneState, PendingReply, StreamError, TerminalGeometry, application_scroll_command,
-        build_replay, decode_tmux_output, extended_output_payload, handle_control_line,
+        CONTROL_FLAGS_VIEWER, CONTROL_FLAGS_WRITER, CONTROL_MODE_ARGUMENT, ClientEvent,
+        ControlNotification, InputKind, MAX_APPLICATION_SCROLL_PAGES,
+        MAX_INITIAL_REPLAY_JOINED_CELLS, MAX_OUTPUT_FRAME_BYTES, MAX_PENDING_OUTPUT_BYTES,
+        OutputQueue, PANE_STATE_FORMAT, PaneState, PendingReply, StreamError, SyncObservation,
+        SyncOutputTracker, TerminalGeometry, WsSink, application_scroll_command, build_replay,
+        decode_tmux_output, extended_output_payload, handle_control_line,
         initial_replay_history_lines, is_mouse_wheel_packet, mouse_wheel_command, output_payload,
-        parse_input_frame, parse_marker, refresh_pane_action, validate_geometry,
+        parse_input_frame, parse_marker, refresh_pane_action, send_batch_acks, validate_geometry,
     };
+    use asupersync::Cx;
+    use asupersync::bytes::Bytes;
+    use asupersync::channel::{mpsc, oneshot};
+    use asupersync::runtime::{Runtime, RuntimeBuilder};
+    use asupersync::time::{sleep, wall_now};
+    use asupersync::web::websocket::Message;
     use std::collections::VecDeque;
+    use std::future::Future;
+    use std::pin::Pin;
     use std::sync::Arc;
     use std::sync::atomic::AtomicUsize;
+
+    fn test_runtime() -> Runtime {
+        RuntimeBuilder::current_thread()
+            .build()
+            .unwrap_or_else(|error| panic!("test runtime: {error}"))
+    }
 
     #[test]
     fn application_scroll_admits_only_fenced_page_navigation() {
@@ -2450,65 +4316,73 @@ mod tests {
         assert!(CONTROL_FLAGS_WRITER.contains("!ignore-size"));
     }
 
-    #[tokio::test(flavor = "current_thread")]
-    async fn current_state_selects_non_first_adopted_pane_and_rejects_missing_identity() {
-        let first = b"%3\t100\t80\t24\t0\t0\t0\t0\t1\t0\t1\t0\t0\t0\t0\t0\t0\t0\t0";
-        let adopted = b"%7\t123\t120\t40\t1\t0\t4\t5\t1\t0\t1\t0\t0\t1\t0\t0\t1\t1\t42";
-        for lines in [
-            vec![first.to_vec(), adopted.to_vec()],
-            vec![first.to_vec()],
-            vec![adopted.to_vec(), adopted.to_vec()],
-        ] {
-            let expected_success = lines.len() == 2 && lines[0].as_slice() == first;
-            let (request_tx, mut request_rx) =
-                tokio::sync::mpsc::channel::<super::CommandRequest>(1);
-            let (_output_tx, output_rx) = tokio::sync::mpsc::unbounded_channel();
-            let actor = tokio::spawn(async move {
-                let request = request_rx
-                    .recv()
-                    .await
-                    .unwrap_or_else(|| panic!("state command was not sent"));
-                assert_eq!(
-                    request.command,
-                    format!("list-panes -t %7 -F '{}'", PANE_STATE_FORMAT)
-                );
-                assert!(
-                    request
-                        .reply
-                        .send(Ok(vec![super::ControlReply { lines }]))
-                        .is_ok()
-                );
-            });
-            let mut control = super::TmuxControl {
-                request_tx,
-                output_rx,
-                pending_output: Arc::new(AtomicUsize::new(0)),
-                deferred: None,
-                next_barrier: 0,
-                shutdown_tx: None,
-                actor,
-                command_timeout: std::time::Duration::from_secs(1),
-                pane_id: "%7".to_owned(),
-                target: "%7".to_owned(),
-            };
-            let result = control.current_state().await;
-            if expected_success {
-                let state = result.unwrap_or_else(|error| panic!("adopted state: {error}"));
-                assert_eq!(state.pane_id, "%7");
-                assert_eq!(
-                    state.geometry,
-                    TerminalGeometry {
-                        cols: 120,
-                        rows: 40
-                    }
-                );
-                assert!(state.alternate);
-                assert_eq!(state.history_size, 42);
-            } else {
-                assert!(matches!(result, Err(StreamError::ControlProtocol(_))));
+    #[test]
+    fn current_state_selects_non_first_adopted_pane_and_rejects_missing_identity() {
+        let rt = test_runtime();
+        let handle = rt.handle();
+        rt.block_on(async move {
+            let cx = crate::current_cx();
+            let first = b"%3\t100\t80\t24\t0\t0\t0\t0\t1\t0\t1\t0\t0\t0\t0\t0\t0\t0\t0";
+            let adopted = b"%7\t123\t120\t40\t1\t0\t4\t5\t1\t0\t1\t0\t0\t1\t0\t0\t1\t1\t42";
+            for lines in [
+                vec![first.to_vec(), adopted.to_vec()],
+                vec![first.to_vec()],
+                vec![adopted.to_vec(), adopted.to_vec()],
+            ] {
+                let expected_success = lines.len() == 2 && lines[0].as_slice() == first;
+                let (request_tx, mut request_rx) = mpsc::channel::<super::CommandRequest>(1);
+                let (_output_tx, output_rx) = mpsc::unbounded_channel();
+                let actor_cx = cx.clone();
+                let actor = handle.spawn(async move {
+                    let request = request_rx
+                        .recv(&actor_cx)
+                        .await
+                        .unwrap_or_else(|error| panic!("state command was not sent: {error}"));
+                    assert_eq!(
+                        request.command,
+                        format!("list-panes -t %7 -F '{}'", PANE_STATE_FORMAT)
+                    );
+                    assert!(
+                        request
+                            .reply
+                            .send_blocking(Ok(vec![super::ControlReply { lines }]))
+                            .is_ok()
+                    );
+                });
+                let mut control = super::TmuxControl {
+                    request_tx,
+                    output_rx,
+                    pending_output: Arc::new(AtomicUsize::new(0)),
+                    deferred: None,
+                    next_barrier: 0,
+                    shutdown_tx: None,
+                    actor,
+                    input_spawn_ctx: None,
+                    input_spawn_attempts: 0,
+                    input_control: None,
+                    command_timeout: std::time::Duration::from_secs(1),
+                    pane_id: "%7".to_owned(),
+                    target: "%7".to_owned(),
+                };
+                let result = control.current_state(&cx).await;
+                if expected_success {
+                    let state = result.unwrap_or_else(|error| panic!("adopted state: {error}"));
+                    assert_eq!(state.pane_id, "%7");
+                    assert_eq!(
+                        state.geometry,
+                        TerminalGeometry {
+                            cols: 120,
+                            rows: 40
+                        }
+                    );
+                    assert!(state.alternate);
+                    assert_eq!(state.history_size, 42);
+                } else {
+                    assert!(matches!(result, Err(StreamError::ControlProtocol(_))));
+                }
+                control.shutdown().await;
             }
-            control.shutdown().await;
-        }
+        });
     }
 
     #[test]
@@ -2521,90 +4395,114 @@ mod tests {
         assert_eq!(initial_replay_history_lines(7, 1_000), 7);
     }
 
-    #[tokio::test(flavor = "current_thread")]
-    async fn initial_replay_executes_single_control_round_trip_and_bounds_history() {
-        for (history_size, raw_history) in [
-            (0_u32, vec![b"spurious-row-0".to_vec()]),
-            (2_u32, vec![b"old-0".to_vec(), b"old-1".to_vec(), b"old-2".to_vec()]),
-        ] {
-            let state_line = format!(
-                "%7\t123\t80\t24\t0\t0\t0\t0\t1\t0\t1\t0\t0\t0\t0\t0\t0\t0\t{history_size}"
-            )
-            .into_bytes();
-            let (request_tx, mut request_rx) =
-                tokio::sync::mpsc::channel::<super::CommandRequest>(2);
-            let (output_tx, output_rx) = tokio::sync::mpsc::unbounded_channel();
-            let _ = output_tx.send(ControlNotification::ReplayBarrier(1));
-            let actor = tokio::spawn(async move {
-                let request = request_rx
-                    .recv()
+    #[test]
+    fn initial_replay_executes_single_control_round_trip_and_bounds_history() {
+        let rt = test_runtime();
+        let handle = rt.handle();
+        rt.block_on(async move {
+            let cx = crate::current_cx();
+            for (history_size, raw_history) in [
+                (0_u32, vec![b"spurious-row-0".to_vec()]),
+                (
+                    2_u32,
+                    vec![b"old-0".to_vec(), b"old-1".to_vec(), b"old-2".to_vec()],
+                ),
+            ] {
+                let state_line = format!(
+                    "%7\t123\t80\t24\t0\t0\t0\t0\t1\t0\t1\t0\t0\t0\t0\t0\t0\t0\t{history_size}"
+                )
+                .into_bytes();
+                let (request_tx, mut request_rx) = mpsc::channel::<super::CommandRequest>(2);
+                let (output_tx, output_rx) = mpsc::unbounded_channel();
+                let _ = output_tx.send(ControlNotification::ReplayBarrier(1));
+                let actor_cx = cx.clone();
+                let actor = handle.spawn(async move {
+                    let request = request_rx
+                        .recv(&actor_cx)
+                        .await
+                        .unwrap_or_else(|error| panic!("replay block was not sent: {error}"));
+                    assert!(request.command.contains("refresh-client -A '%7:pause'"));
+                    assert!(
+                        request
+                            .command
+                            .contains("capture-pane -epq -t %7 -J -S -4000 -E -1")
+                    );
+                    assert!(request.command.contains("capture-pane -epq -t %7 -N"));
+                    assert!(request.command.contains("refresh-client -A '%7:continue'"));
+                    assert!(
+                        request
+                            .reply
+                            .send_blocking(Ok(vec![
+                                super::ControlReply { lines: Vec::new() },
+                                super::ControlReply {
+                                    lines: vec![state_line],
+                                },
+                                super::ControlReply { lines: raw_history },
+                                super::ControlReply {
+                                    lines: vec![b"visible-live-row".to_vec()],
+                                },
+                                super::ControlReply { lines: Vec::new() },
+                            ]))
+                            .is_ok()
+                    );
+                    assert!(request_rx.try_recv().is_err());
+                });
+                let mut control = super::TmuxControl {
+                    request_tx,
+                    output_rx,
+                    pending_output: Arc::new(AtomicUsize::new(0)),
+                    deferred: None,
+                    next_barrier: 0,
+                    shutdown_tx: None,
+                    actor,
+                    input_spawn_ctx: None,
+                    input_spawn_attempts: 0,
+                    input_control: None,
+                    command_timeout: std::time::Duration::from_secs(1),
+                    pane_id: "%7".to_owned(),
+                    target: "%7".to_owned(),
+                };
+                let snapshot = control
+                    .initial_replay(&cx)
                     .await
-                    .unwrap_or_else(|| panic!("replay block was not sent"));
-                assert!(request.command.contains("refresh-client -A '%7:pause'"));
-                assert!(request.command.contains("capture-pane -epq -t %7 -J -S -4000 -E -1"));
-                assert!(request.command.contains("capture-pane -epq -t %7 -N"));
-                assert!(request.command.contains("refresh-client -A '%7:continue'"));
+                    .unwrap_or_else(|error| panic!("single-trip replay: {error}"));
+                assert_eq!(snapshot.geometry, TerminalGeometry { cols: 80, rows: 24 });
                 assert!(
-                    request
-                        .reply
-                        .send(Ok(vec![
-                            super::ControlReply { lines: Vec::new() },
-                            super::ControlReply {
-                                lines: vec![state_line],
-                            },
-                            super::ControlReply { lines: raw_history },
-                            super::ControlReply {
-                                lines: vec![b"visible-live-row".to_vec()],
-                            },
-                            super::ControlReply { lines: Vec::new() },
-                        ]))
-                        .is_ok()
-                );
-                assert!(request_rx.try_recv().is_err());
-            });
-            let mut control = super::TmuxControl {
-                request_tx,
-                output_rx,
-                pending_output: Arc::new(AtomicUsize::new(0)),
-                deferred: None,
-                next_barrier: 0,
-                shutdown_tx: None,
-                actor,
-                command_timeout: std::time::Duration::from_secs(1),
-                pane_id: "%7".to_owned(),
-                target: "%7".to_owned(),
-            };
-            let snapshot = control
-                .initial_replay()
-                .await
-                .unwrap_or_else(|error| panic!("single-trip replay: {error}"));
-            assert_eq!(
-                snapshot.geometry,
-                TerminalGeometry {
-                    cols: 80,
-                    rows: 24
-                }
-            );
-            assert!(
-                snapshot
-                    .bytes
-                    .windows(b"visible-live-row".len())
-                    .any(|w| w == b"visible-live-row")
-            );
-            if history_size == 0 {
-                assert!(
-                    !snapshot
+                    snapshot
                         .bytes
-                        .windows(b"spurious-row-0".len())
-                        .any(|w| w == b"spurious-row-0")
+                        .windows(b"visible-live-row".len())
+                        .any(|w| w == b"visible-live-row")
                 );
-            } else {
-                assert!(!snapshot.bytes.windows(b"old-0".len()).any(|w| w == b"old-0"));
-                assert!(snapshot.bytes.windows(b"old-1".len()).any(|w| w == b"old-1"));
-                assert!(snapshot.bytes.windows(b"old-2".len()).any(|w| w == b"old-2"));
+                if history_size == 0 {
+                    assert!(
+                        !snapshot
+                            .bytes
+                            .windows(b"spurious-row-0".len())
+                            .any(|w| w == b"spurious-row-0")
+                    );
+                } else {
+                    assert!(
+                        !snapshot
+                            .bytes
+                            .windows(b"old-0".len())
+                            .any(|w| w == b"old-0")
+                    );
+                    assert!(
+                        snapshot
+                            .bytes
+                            .windows(b"old-1".len())
+                            .any(|w| w == b"old-1")
+                    );
+                    assert!(
+                        snapshot
+                            .bytes
+                            .windows(b"old-2".len())
+                            .any(|w| w == b"old-2")
+                    );
+                }
+                control.shutdown().await;
             }
-            control.shutdown().await;
-        }
+        });
     }
 
     #[test]
@@ -2949,10 +4847,10 @@ mod tests {
 
     fn output_queue() -> (
         OutputQueue,
-        tokio::sync::mpsc::UnboundedReceiver<ControlNotification>,
+        mpsc::UnboundedReceiver<ControlNotification>,
         Arc<AtomicUsize>,
     ) {
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, rx) = mpsc::unbounded_channel();
         let pending_bytes = Arc::new(AtomicUsize::new(0));
         (
             OutputQueue {
@@ -2972,6 +4870,7 @@ mod tests {
             handle_control_line(
                 line,
                 "%1",
+                false,
                 &mut greeting,
                 &mut ready,
                 pending,
@@ -2987,9 +4886,9 @@ mod tests {
         barrier: Option<u64>,
     ) -> (
         PendingReply,
-        tokio::sync::oneshot::Receiver<Result<Vec<super::ControlReply>, StreamError>>,
+        oneshot::Receiver<Result<Vec<super::ControlReply>, StreamError>>,
     ) {
-        let (reply, receiver) = tokio::sync::oneshot::channel();
+        let (reply, receiver) = oneshot::channel();
         (
             PendingReply {
                 reply,
@@ -3085,60 +4984,68 @@ mod tests {
         assert!(pending.is_empty());
     }
 
-    #[tokio::test(flavor = "current_thread")]
-    async fn viewer_output_is_coalesced_in_order_and_discarded_only_before_barrier() {
-        let (output, output_rx, pending_output) = output_queue();
-        let (request_tx, _request_rx) = tokio::sync::mpsc::channel(1);
-        let mut control = super::TmuxControl {
-            request_tx,
-            output_rx,
-            pending_output: Arc::clone(&pending_output),
-            deferred: None,
-            next_barrier: 0,
-            shutdown_tx: None,
-            actor: tokio::spawn(async {}),
-            command_timeout: std::time::Duration::from_secs(1),
-            pane_id: "%1".to_owned(),
-            target: "%1".to_owned(),
-        };
-        for notification in [
-            ControlNotification::Output(b"old".to_vec()),
-            ControlNotification::ReplayBarrier(1),
-            ControlNotification::Output(b"a".to_vec()),
-            ControlNotification::Output(b"b".to_vec()),
-            ControlNotification::LayoutChanged,
-            ControlNotification::Output(vec![b'x'; MAX_OUTPUT_FRAME_BYTES - 1]),
-            ControlNotification::Output(b"yy".to_vec()),
-        ] {
-            output
-                .push(notification)
-                .unwrap_or_else(|error| panic!("push: {error}"));
-        }
-        control
-            .discard_until_barrier(1)
-            .unwrap_or_else(|error| panic!("barrier: {error}"));
-        let Some(ControlNotification::Output(first)) = control.notification().await else {
-            panic!("expected output after the barrier");
-        };
-        assert_eq!(control.coalesce_output(first), b"ab");
-        assert!(matches!(
-            control.notification().await,
-            Some(ControlNotification::LayoutChanged)
-        ));
-        let Some(ControlNotification::Output(large)) = control.notification().await else {
-            panic!("expected large output");
-        };
-        assert_eq!(
-            control.coalesce_output(large).len(),
-            MAX_OUTPUT_FRAME_BYTES - 1
-        );
-        assert!(matches!(
-            control.notification().await,
-            Some(ControlNotification::Output(bytes)) if bytes == b"yy"
-        ));
-        assert_eq!(pending_output.load(std::sync::atomic::Ordering::Acquire), 0);
-        assert!(control.discard_until_barrier(2).is_err());
-        control.shutdown().await;
+    #[test]
+    fn viewer_output_is_coalesced_in_order_and_discarded_only_before_barrier() {
+        let rt = test_runtime();
+        let handle = rt.handle();
+        rt.block_on(async move {
+            let cx = crate::current_cx();
+            let (output, output_rx, pending_output) = output_queue();
+            let (request_tx, _request_rx) = mpsc::channel(1);
+            let mut control = super::TmuxControl {
+                request_tx,
+                output_rx,
+                pending_output: Arc::clone(&pending_output),
+                deferred: None,
+                next_barrier: 0,
+                shutdown_tx: None,
+                actor: handle.spawn(async {}),
+                input_spawn_ctx: None,
+                input_spawn_attempts: 0,
+                input_control: None,
+                command_timeout: std::time::Duration::from_secs(1),
+                pane_id: "%1".to_owned(),
+                target: "%1".to_owned(),
+            };
+            for notification in [
+                ControlNotification::Output(b"old".to_vec()),
+                ControlNotification::ReplayBarrier(1),
+                ControlNotification::Output(b"a".to_vec()),
+                ControlNotification::Output(b"b".to_vec()),
+                ControlNotification::LayoutChanged,
+                ControlNotification::Output(vec![b'x'; MAX_OUTPUT_FRAME_BYTES - 1]),
+                ControlNotification::Output(b"yy".to_vec()),
+            ] {
+                output
+                    .push(notification)
+                    .unwrap_or_else(|error| panic!("push: {error}"));
+            }
+            control
+                .discard_until_barrier(1)
+                .unwrap_or_else(|error| panic!("barrier: {error}"));
+            let Some(ControlNotification::Output(first)) = control.notification(&cx).await else {
+                panic!("expected output after the barrier");
+            };
+            assert_eq!(control.coalesce_output(first), b"ab");
+            assert!(matches!(
+                control.notification(&cx).await,
+                Some(ControlNotification::LayoutChanged)
+            ));
+            let Some(ControlNotification::Output(large)) = control.notification(&cx).await else {
+                panic!("expected large output");
+            };
+            assert_eq!(
+                control.coalesce_output(large).len(),
+                MAX_OUTPUT_FRAME_BYTES - 1
+            );
+            assert!(matches!(
+                control.notification(&cx).await,
+                Some(ControlNotification::Output(bytes)) if bytes == b"yy"
+            ));
+            assert_eq!(pending_output.load(std::sync::atomic::Ordering::Acquire), 0);
+            assert!(control.discard_until_barrier(2).is_err());
+            control.shutdown().await;
+        });
     }
 
     #[test]
@@ -3163,87 +5070,323 @@ mod tests {
     }
 
     #[test]
-    fn hello_warm_flag_defaults_false_and_parses_true() {
-        let active: super::ClientEvent = serde_json::from_str(r#"{"type":"hello","cols":80,"rows":24}"#)
+    fn hello_warm_pause_and_resume_client_events_parse_cleanly() {
+        let active: ClientEvent = serde_json::from_str(r#"{"type":"hello","cols":80,"rows":24}"#)
             .unwrap_or_else(|error| panic!("active hello: {error}"));
-        assert!(matches!(active, super::ClientEvent::Hello { cols: 80, rows: 24, warm: false }));
-        let warm: super::ClientEvent =
+        assert!(matches!(
+            active,
+            ClientEvent::Hello {
+                cols: 80,
+                rows: 24,
+                warm: false,
+                flow: false
+            }
+        ));
+        let warm: ClientEvent =
             serde_json::from_str(r#"{"type":"hello","cols":80,"rows":24,"warm":true}"#)
                 .unwrap_or_else(|error| panic!("warm hello: {error}"));
-        assert!(matches!(warm, super::ClientEvent::Hello { cols: 80, rows: 24, warm: true }));
+        assert!(matches!(
+            warm,
+            ClientEvent::Hello {
+                cols: 80,
+                rows: 24,
+                warm: true,
+                flow: false
+            }
+        ));
+        let flow_hello: ClientEvent =
+            serde_json::from_str(r#"{"type":"hello","cols":80,"rows":24,"flow":true}"#)
+                .unwrap_or_else(|error| panic!("flow hello: {error}"));
+        assert!(matches!(
+            flow_hello,
+            ClientEvent::Hello {
+                cols: 80,
+                rows: 24,
+                warm: false,
+                flow: true
+            }
+        ));
+        let flow_ack: ClientEvent = serde_json::from_str(r#"{"type":"flow","bytes":16384}"#)
+            .unwrap_or_else(|error| panic!("flow ack: {error}"));
+        assert!(matches!(flow_ack, ClientEvent::Flow { bytes: 16_384 }));
+        let pause: ClientEvent = serde_json::from_str(r#"{"type":"pause"}"#)
+            .unwrap_or_else(|error| panic!("pause event: {error}"));
+        assert!(matches!(pause, ClientEvent::Pause));
+        let resume: ClientEvent = serde_json::from_str(r#"{"type":"resume"}"#)
+            .unwrap_or_else(|error| panic!("resume event: {error}"));
+        assert!(matches!(resume, ClientEvent::Resume));
+    }
+
+    #[test]
+    fn sync_output_tracker_detects_dec_2026_across_chunk_splits() {
+        let mut tracker = SyncOutputTracker::default();
+        assert_eq!(
+            tracker.observe(b"a"),
+            SyncObservation {
+                in_sync: false,
+                ended_sync: false
+            }
+        );
+        // Split `\x1b[?2026h` across two chunks.
+        assert_eq!(
+            tracker.observe(b"body\x1b[?20"),
+            SyncObservation {
+                in_sync: false,
+                ended_sync: false
+            }
+        );
+        assert_eq!(
+            tracker.observe(b"26hframe-data"),
+            SyncObservation {
+                in_sync: true,
+                ended_sync: false
+            }
+        );
+        // Split `\x1b[?2026l` across two chunks.
+        assert_eq!(
+            tracker.observe(b"more\x1b[?2"),
+            SyncObservation {
+                in_sync: true,
+                ended_sync: false
+            }
+        );
+        assert_eq!(
+            tracker.observe(b"026l"),
+            SyncObservation {
+                in_sync: false,
+                ended_sync: true
+            }
+        );
+    }
+
+    #[test]
+    fn output_pacing_flushes_leading_edge_immediately_and_coalesces_bursts() {
+        let t0 = asupersync::types::Time::from_millis(1_000);
+        let plain = SyncObservation {
+            in_sync: false,
+            ended_sync: false,
+        };
+        // Leading edge after idle: 0ms latency even for >32B echoes.
+        assert_eq!(
+            super::decide_output_pace(t0, 256, plain, false, t0, None),
+            super::OutputPaceAction::FlushNow
+        );
+        // Subsequent burst chunk within 8ms window defers until pace deadline.
+        let next_pace = super::advance_pace_time(t0);
+        let t1 = asupersync::types::Time::from_millis(1_002);
+        assert_eq!(
+            super::decide_output_pace(t1, 1024, plain, false, next_pace, None),
+            super::OutputPaceAction::DeferUntil(next_pace)
+        );
+        // Large burst >= 64 KiB flushes immediately without waiting.
+        assert_eq!(
+            super::decide_output_pace(
+                t1,
+                super::BURST_FLUSH_THRESHOLD_BYTES,
+                plain,
+                false,
+                next_pace,
+                Some(next_pace)
+            ),
+            super::OutputPaceAction::FlushNow
+        );
+        // DEC ?2026h defers up to 16ms; ?2026l flushes immediately on idle
+        // leading edge, while coalescing rapid ?2026h..l bursts within 8ms.
+        let in_sync = SyncObservation {
+            in_sync: true,
+            ended_sync: false,
+        };
+        let ended_sync = SyncObservation {
+            in_sync: false,
+            ended_sync: true,
+        };
+        assert!(matches!(
+            super::decide_output_pace(t0, 128, in_sync, false, t0, None),
+            super::OutputPaceAction::DeferUntil(_)
+        ));
+        assert_eq!(
+            super::decide_output_pace(t0, 128, ended_sync, false, t0, Some(next_pace)),
+            super::OutputPaceAction::FlushNow
+        );
+        assert_eq!(
+            super::decide_output_pace(t1, 128, ended_sync, false, next_pace, Some(next_pace)),
+            super::OutputPaceAction::DeferUntil(next_pace)
+        );
+    }
+
+    struct RecordingSink {
+        messages: Vec<String>,
+    }
+
+    impl WsSink for RecordingSink {
+        fn send_msg<'a>(
+            &'a mut self,
+            _cx: &'a Cx,
+            message: Message,
+        ) -> Pin<Box<dyn Future<Output = Result<(), StreamError>> + Send + 'a>> {
+            Box::pin(async move {
+                if let Message::Text(text) = message {
+                    self.messages.push(text);
+                }
+                Ok(())
+            })
+        }
+    }
+
+    #[test]
+    fn batch_acks_advance_sequence_strictly_by_one_for_coalesced_frames() {
+        test_runtime().block_on(async {
+            let cx = crate::current_cx();
+            let mut sink = RecordingSink {
+                messages: Vec::new(),
+            };
+            let view = super::TerminalControlView {
+                schema: "termdeck.terminal-control.v1",
+                pane_id: "pane-1".to_owned(),
+                state: "controlled",
+                controller_device_id: Some("dev-1".to_owned()),
+                mine: true,
+                epoch: Some(1),
+                expires_at_unix_ms: Some(99_999),
+                next_sequence: Some(13),
+                indeterminate: false,
+            };
+            let frames = vec![
+                (10, b"\x1b[<35;1;1M".to_vec()),
+                (11, b"\x1b[<35;2;1M".to_vec()),
+                (12, b"\x1b[<35;3;1M".to_vec()),
+            ];
+            send_batch_acks(&cx, &mut sink, &frames, &view)
+                .await
+                .unwrap_or_else(|error| panic!("batch acks: {error}"));
+            assert_eq!(sink.messages.len(), 3);
+            for (idx, expected_seq) in [10_u64, 11, 12].into_iter().enumerate() {
+                let parsed: serde_json::Value = serde_json::from_str(&sink.messages[idx])
+                    .unwrap_or_else(|error| panic!("parse ack: {error}"));
+                assert_eq!(parsed["type"], "ack");
+                assert_eq!(parsed["sequence"], expected_seq);
+                assert_eq!(parsed["control"]["next_sequence"], expected_seq + 1);
+            }
+        });
     }
 
     struct PendingSink;
-    impl futures_util::Sink<axum::extract::ws::Message> for PendingSink {
-        type Error = std::io::Error;
-        fn poll_ready(
-            self: std::pin::Pin<&mut Self>,
-            _cx: &mut std::task::Context<'_>,
-        ) -> std::task::Poll<Result<(), Self::Error>> {
-            std::task::Poll::Pending
-        }
-        fn start_send(
-            self: std::pin::Pin<&mut Self>,
-            _item: axum::extract::ws::Message,
-        ) -> Result<(), Self::Error> {
-            Ok(())
-        }
-        fn poll_flush(
-            self: std::pin::Pin<&mut Self>,
-            _cx: &mut std::task::Context<'_>,
-        ) -> std::task::Poll<Result<(), Self::Error>> {
-            std::task::Poll::Pending
-        }
-        fn poll_close(
-            self: std::pin::Pin<&mut Self>,
-            _cx: &mut std::task::Context<'_>,
-        ) -> std::task::Poll<Result<(), Self::Error>> {
-            std::task::Poll::Pending
+    impl WsSink for PendingSink {
+        fn send_msg<'a>(
+            &'a mut self,
+            _cx: &'a Cx,
+            _message: Message,
+        ) -> Pin<Box<dyn Future<Output = Result<(), StreamError>> + Send + 'a>> {
+            Box::pin(std::future::pending())
         }
     }
 
-    #[tokio::test(flavor = "current_thread")]
-    async fn revoked_session_aborts_blocked_websocket_write_within_one_second() {
-        let revoked = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let revoked_flag = Arc::clone(&revoked);
-        tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            revoked_flag.store(true, std::sync::atomic::Ordering::Release);
-        });
-        let start = tokio::time::Instant::now();
-        let mut sink = PendingSink;
-        // Exercise the exact production 5s send timeout + 1s session check interval.
-        let result = super::send_sink_message_checked(
-            &mut sink,
-            axum::extract::ws::Message::Binary(vec![b'x'; 1024].into()),
-            || {
-                let is_revoked = revoked.load(std::sync::atomic::Ordering::Acquire);
-                async move {
-                    if is_revoked {
-                        Err(StreamError::SessionUnavailable)
-                    } else {
-                        Ok(())
+    #[test]
+    fn revoked_session_aborts_blocked_websocket_write_within_one_second() {
+        let rt = test_runtime();
+        let handle = rt.handle();
+        rt.block_on(async move {
+            let cx = crate::current_cx();
+            let revoked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let revoked_flag = Arc::clone(&revoked);
+            handle.spawn(async move {
+                sleep(wall_now(), std::time::Duration::from_millis(50)).await;
+                revoked_flag.store(true, std::sync::atomic::Ordering::Release);
+            });
+            let start = std::time::Instant::now();
+            let mut sink = PendingSink;
+            // Exercise the exact production 15s send timeout + 1s session check interval.
+            let result = super::send_sink_message_checked(
+                &cx,
+                &mut sink,
+                Message::Binary(Bytes::from(vec![b'x'; 1024])),
+                || {
+                    let is_revoked = revoked.load(std::sync::atomic::Ordering::Acquire);
+                    async move {
+                        if is_revoked {
+                            Err(StreamError::SessionUnavailable)
+                        } else {
+                            Ok(())
+                        }
                     }
-                }
-            },
-        )
-        .await;
-        let elapsed = start.elapsed();
-        assert!(matches!(result, Err(StreamError::SessionUnavailable)));
-        assert!(
-            elapsed <= std::time::Duration::from_millis(1_250),
-            "revocation took {elapsed:?} instead of <= 1s during backpressured send"
-        );
+                },
+            )
+            .await;
+            let elapsed = start.elapsed();
+            assert!(matches!(result, Err(StreamError::SessionUnavailable)));
+            assert!(
+                elapsed <= std::time::Duration::from_millis(1_250),
+                "revocation took {elapsed:?} instead of <= 1s during backpressured send"
+            );
 
-        // When session stays valid, a stalled peer hits the send timeout cleanly as Backpressure.
-        let bp_result = super::send_sink_message_with_intervals(
-            &mut sink,
-            axum::extract::ws::Message::Binary(vec![b'y'; 64].into()),
-            std::time::Duration::from_millis(120),
-            std::time::Duration::from_millis(40),
-            || async { Ok(()) },
-        )
-        .await;
-        assert!(matches!(bp_result, Err(StreamError::Backpressure)));
+            // When session stays valid, a stalled peer hits the send timeout cleanly as Backpressure.
+            let bp_result = super::send_sink_message_with_intervals(
+                &cx,
+                &mut sink,
+                Message::Binary(Bytes::from(vec![b'y'; 64])),
+                std::time::Duration::from_millis(120),
+                std::time::Duration::from_millis(40),
+                || async { Ok(()) },
+            )
+            .await;
+            assert!(matches!(bp_result, Err(StreamError::Backpressure)));
+        });
+    }
+
+    #[test]
+    fn sync_output_tracker_detects_alt_screen_across_chunk_splits() {
+        let mut tracker = SyncOutputTracker::default();
+        assert!(!tracker.in_alt_screen());
+        // Split `\x1b[?1049h` across two chunks.
+        tracker.observe(b"prompt\x1b[?10");
+        assert!(!tracker.in_alt_screen());
+        tracker.observe(b"49hframe");
+        assert!(tracker.in_alt_screen());
+        // `reset_sync` preserves tracked alternate-screen state.
+        tracker.reset_sync();
+        assert!(tracker.in_alt_screen());
+        // Split `\x1b[?1049l` across two chunks.
+        tracker.observe(b"bye\x1b[?104");
+        assert!(tracker.in_alt_screen());
+        tracker.observe(b"9lshell");
+        assert!(!tracker.in_alt_screen());
+        // Legacy `?47h`/`?47l` also tracked.
+        tracker.observe(b"\x1b[?47h");
+        assert!(tracker.in_alt_screen());
+        tracker.observe(b"\x1b[?47l");
+        assert!(!tracker.in_alt_screen());
+    }
+
+    #[test]
+    fn adjust_flow_window_adapts_within_bounds() {
+        let shrunk = super::adjust_flow_window(
+            super::FLOW_INITIAL_WINDOW_BYTES,
+            super::FLOW_TARGET_ACK_MS + 50,
+        );
+        assert_eq!(shrunk, super::FLOW_MIN_WINDOW_BYTES);
+
+        let floor = super::adjust_flow_window(super::FLOW_MIN_WINDOW_BYTES, 500);
+        assert_eq!(floor, super::FLOW_MIN_WINDOW_BYTES);
+
+        let grown = super::adjust_flow_window(super::FLOW_INITIAL_WINDOW_BYTES, 4);
+        assert!(grown > super::FLOW_INITIAL_WINDOW_BYTES);
+        assert!(grown <= super::FLOW_MAX_WINDOW_BYTES);
+
+        let ceiling = super::adjust_flow_window(super::FLOW_MAX_WINDOW_BYTES, 1);
+        assert_eq!(ceiling, super::FLOW_MAX_WINDOW_BYTES);
+    }
+
+    #[test]
+    fn build_visible_repaint_wraps_alt_screen_in_dec_2026_sync_frame() {
+        let mut state = plain_state();
+        state.alternate = true;
+        state.mouse_all = true;
+        state.mouse_sgr = true;
+        let frame = super::build_visible_repaint(&state, 24, vec![b"ECHO:Q01".to_vec()])
+            .unwrap_or_else(|error| panic!("visible repaint: {error}"));
+        assert!(frame.starts_with(b"\x1b[?2026h"));
+        assert!(frame.ends_with(b"\x1b[?2026l"));
+        assert!(frame.windows(8).any(|w| w == b"\x1b[?1049h"));
+        assert!(frame.windows(8).any(|w| w == b"ECHO:Q01"));
     }
 }

@@ -10,7 +10,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc as std_mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::sync::oneshot;
 
 const MAGIC: &[u8] = b"T1000J1\n";
 const MAX_RECORD: usize = 8 * 1024 * 1024 + 4;
@@ -266,11 +265,7 @@ impl Journal {
                     && value.as_bytes() == self.generation.as_bytes()
             });
         if !pointer_current {
-            publish(
-                &pointer_path,
-                self.generation.as_bytes(),
-                &self.generation,
-            )?;
+            publish(&pointer_path, self.generation.as_bytes(), &self.generation)?;
             directory.sync_all()?;
         }
         self.published_initial_commit = true;
@@ -283,7 +278,7 @@ enum AsyncJournalCommand {
         data: Vec<u8>,
         geometry: Option<(u16, u16)>,
     },
-    Finish(oneshot::Sender<io::Result<()>>),
+    Finish(std_mpsc::SyncSender<io::Result<()>>),
 }
 
 /// Bounded asynchronous output journal writer that keeps disk `fsync()` latency
@@ -301,9 +296,15 @@ impl AsyncJournal {
         let failed = Arc::new(Mutex::new(None));
         let worker_queued = Arc::clone(&queued_bytes);
         let worker_failed = Arc::clone(&failed);
-        tokio::task::spawn_blocking(move || {
-            async_journal_worker(root, id, rx, worker_queued, worker_failed);
-        });
+        if std::thread::Builder::new()
+            .name("td-journal".to_owned())
+            .spawn(move || {
+                async_journal_worker(root, id, rx, worker_queued, worker_failed);
+            })
+            .is_err()
+        {
+            record_journal_failure(&failed, "terminal recording worker could not start");
+        }
         Self {
             tx: Some(tx),
             queued_bytes,
@@ -356,9 +357,14 @@ impl AsyncJournal {
         let Some(tx) = self.tx.take() else {
             return;
         };
-        let (reply_tx, reply_rx) = oneshot::channel();
+        let (reply_tx, reply_rx) = std_mpsc::sync_channel(1);
         if tx.send(AsyncJournalCommand::Finish(reply_tx)).is_ok() {
-            let _result = tokio::time::timeout(FINISH_TIMEOUT, reply_rx).await;
+            let _result = asupersync::time::timeout(
+                asupersync::time::wall_now(),
+                FINISH_TIMEOUT,
+                asupersync::runtime::spawn_blocking(move || reply_rx.recv_timeout(FINISH_TIMEOUT)),
+            )
+            .await;
         }
     }
 }
@@ -483,14 +489,13 @@ pub(crate) async fn append(
 ) -> io::Result<()> {
     let journal = Arc::clone(journal);
     let bytes = bytes.to_vec();
-    tokio::task::spawn_blocking(move || {
+    asupersync::runtime::spawn_blocking(move || {
         journal
             .lock()
             .map_err(|_| invalid("terminal recording lock failed"))?
             .append(&bytes, geometry)
     })
     .await
-    .map_err(|_| invalid("terminal recording worker failed"))?
 }
 
 #[derive(Serialize)]
@@ -797,9 +802,9 @@ mod tests {
     #[test]
     fn async_journal_coalesces_bursts_and_drains_on_finish() -> io::Result<()> {
         let fixture = Fixture::new()?;
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .map_err(|error| invalid(&format!("runtime: {error}")))?;
         runtime.block_on(async {
             let mut journal = AsyncJournal::spawn(fixture.0.clone(), "async-tab".to_owned());
             journal.enqueue(b"reset", Some((80, 24)))?;
@@ -852,16 +857,17 @@ mod tests {
     }
 
     #[test]
-    fn primary_pipe_sink_alive_verifies_live_owner_and_rejects_missing_or_stale() -> io::Result<()> {
+    fn primary_pipe_sink_alive_verifies_live_owner_and_rejects_missing_or_stale() -> io::Result<()>
+    {
         let fixture = Fixture::new()?;
         assert!(!primary_pipe_sink_alive(&fixture.0, "tab-x"));
         let mut journal = Journal::new(&fixture.0, "tab-x")?;
         journal.append(b"initial", Some((80, 24)))?;
         let pid = std::process::id();
-        let (ppid, starttime) = proc_stat_ppid_start(pid)
-            .ok_or_else(|| invalid("self stat unavailable"))?;
-        let (_, server_start) = proc_stat_ppid_start(ppid)
-            .ok_or_else(|| invalid("parent stat unavailable"))?;
+        let (ppid, starttime) =
+            proc_stat_ppid_start(pid).ok_or_else(|| invalid("self stat unavailable"))?;
+        let (_, server_start) =
+            proc_stat_ppid_start(ppid).ok_or_else(|| invalid("parent stat unavailable"))?;
         let owner = serde_json::json!({
             "session_id": "tab-x",
             "pid": pid,
@@ -907,7 +913,9 @@ mod tests {
         journal.append(b"archived-hello", Some((90, 30)))?;
         journal.append(b"-world", None)?;
         let tdj_path = journal.directory.join(&journal.generation);
-        let zst_path = journal.directory.join(format!("{}.zst", journal.generation));
+        let zst_path = journal
+            .directory
+            .join(format!("{}.zst", journal.generation));
         let zst_out = OpenOptions::new()
             .write(true)
             .create_new(true)

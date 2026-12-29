@@ -2,14 +2,14 @@
 //! Storage admission happens in the release-bound Python service wrapper.
 //! Recheck its path/identity contract here after exec and before each operation.
 
+use asupersync::net::unix::UnixStream;
+use asupersync::process::Command;
 use std::fs;
 use std::io;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use tokio::net::UnixStream;
-use tokio::process::Command;
 
 const PEER_VALIDATION_TTL: Duration = Duration::from_secs(2);
 
@@ -146,26 +146,32 @@ impl Runtime {
     }
 
     async fn validate_peer(&self, executable: &Path) -> io::Result<()> {
-        let stream = tokio::time::timeout(
+        let stream = asupersync::time::timeout(
+            asupersync::time::wall_now(),
             Duration::from_millis(250),
             UnixStream::connect(self.socket()),
         )
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "tmux peer check timed out"))?
         .map_err(|error| {
-            if matches!(error.kind(), io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound) {
-                io::Error::new(io::ErrorKind::NotConnected,
-                    "tmux server is unavailable; saved terminals await recovery")
+            if matches!(
+                error.kind(),
+                io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
+            ) {
+                io::Error::new(
+                    io::ErrorKind::NotConnected,
+                    "tmux server is unavailable; saved terminals await recovery",
+                )
             } else {
                 error
             }
         })?;
         let peer = stream.peer_cred()?;
         let pid = peer
-            .pid()
+            .pid
             .filter(|pid| *pid > 1)
             .ok_or_else(|| refused("tmux peer PID is unavailable"))?;
-        if peer.uid() != self.uid {
+        if peer.uid != self.uid {
             return Err(refused("tmux peer owner is foreign"));
         }
         let executable = executable.to_path_buf();
@@ -176,7 +182,7 @@ impl Runtime {
             uid: self.uid,
             cached_peer: Mutex::new(None),
         };
-        tokio::task::spawn_blocking(move || {
+        asupersync::runtime::spawn_blocking(move || {
             let peer_exe = fs::metadata(format!("/proc/{pid}/exe"))?;
             let expected_exe = fs::metadata(&executable)?;
             if (peer_exe.dev(), peer_exe.ino()) != (expected_exe.dev(), expected_exe.ino()) {
@@ -193,7 +199,6 @@ impl Runtime {
             snapshot.validate(true)
         })
         .await
-        .map_err(|error| io::Error::other(format!("tmux peer verification task failed: {error}")))?
     }
 
     async fn validate_peer_cached(
@@ -244,10 +249,12 @@ pub(crate) async fn command(executable: &Path) -> io::Result<Command> {
     let mut command = Command::new(executable);
     command.env_remove("TMUX");
     if let Some(runtime) = admitted()? {
-        let socket_identity = tokio::task::spawn_blocking(move || runtime.validate_socket_identity(true))
-            .await
-            .map_err(|error| io::Error::other(format!("tmux socket verification task failed: {error}")))??;
-        runtime.validate_peer_cached(executable, socket_identity).await?;
+        let socket_identity =
+            asupersync::runtime::spawn_blocking(move || runtime.validate_socket_identity(true))
+                .await?;
+        runtime
+            .validate_peer_cached(executable, socket_identity)
+            .await?;
         command.arg("-S").arg(runtime.socket());
         command.env("TMUX_TMPDIR", &runtime.root);
     }
@@ -343,20 +350,28 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn stale_socket_reports_absent_owner_without_deleting_it()
+    #[test]
+    fn stale_socket_reports_absent_owner_without_deleting_it()
     -> Result<(), Box<dyn std::error::Error>> {
         let fixture = Fixture::new()?;
         drop(fixture.listen()?);
         let before = fs::symlink_metadata(fixture.0.socket())?;
         fixture.0.validate(true)?;
-        let error = fixture.0.validate_peer(Path::new("/usr/bin/tmux"))
-            .await.err().ok_or_else(|| refused("stale socket was accepted"))?;
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread().build()?;
+        let error = runtime
+            .block_on(fixture.0.validate_peer(Path::new("/usr/bin/tmux")))
+            .err()
+            .ok_or_else(|| refused("stale socket was accepted"))?;
         assert_eq!(error.kind(), io::ErrorKind::NotConnected);
-        assert_eq!(error.to_string(), "tmux server is unavailable; saved terminals await recovery");
+        assert_eq!(
+            error.to_string(),
+            "tmux server is unavailable; saved terminals await recovery"
+        );
         let after = fs::symlink_metadata(fixture.0.socket())?;
-        assert_eq!((before.dev(), before.ino(), before.mode()),
-                   (after.dev(), after.ino(), after.mode()));
+        assert_eq!(
+            (before.dev(), before.ino(), before.mode()),
+            (after.dev(), after.ino(), after.mode())
+        );
         Ok(())
     }
 
@@ -419,10 +434,13 @@ mod tests {
     fn foreign_listener_fails_peer_executable_check() -> Result<(), Box<dyn std::error::Error>> {
         let fixture = Fixture::new()?;
         let _listener = fixture.listen()?;
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-        let result = runtime.block_on(fixture.0.validate_peer(Path::new("/usr/bin/tmux")));
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread().build()?;
+        let expected_executable = if Path::new("/usr/bin/tmux").exists() {
+            Path::new("/usr/bin/tmux")
+        } else {
+            Path::new("/bin/sh")
+        };
+        let result = runtime.block_on(fixture.0.validate_peer(expected_executable));
         assert!(
             result
                 .err()

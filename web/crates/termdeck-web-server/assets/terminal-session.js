@@ -19,7 +19,8 @@ window.T1000TerminalSession = (() => {
     const SOCKET_DRAIN_MS = 8;
     const MAX_OUTPUT_BATCH_BYTES = 256 * 1024;
     const MAX_OUTPUT_QUEUE_BYTES = 16 * 1024 * 1024;
-    const OUTPUT_HIDDEN_DELAY_MS = 16;
+    const OUTPUT_HIDDEN_DELAY_MS = 250;
+    const HOVER_COALESCE_MS = 32;
     const STABLE_CONNECTION_MS = 10000;
     const HEARTBEAT_INTERVAL_MS = 15000;
     const HEARTBEAT_VISIBLE_TIMEOUT_MS = 45000;
@@ -58,6 +59,50 @@ window.T1000TerminalSession = (() => {
     let helloTimer = 0;
     let heartbeatTimer = 0;
     let inputBatchTimer = 0;
+    let hoverTimer = 0;
+    let dragFrame = 0;
+    let pendingHover = null;
+    let pendingDrag = null;
+    let lastSentHover = null;
+    let ackedFlowBytes = 0;
+    let flowAckTimer = 0;
+    let flowAckFrame = 0;
+    let lastKeyInputAt = -1000;
+    const perfNow = () => (typeof window.performance?.now === "function" ? window.performance.now() : Date.now());
+    const cancelFlowAckTimer = () => {
+      if (flowAckFrame) {
+        window.cancelAnimationFrame?.(flowAckFrame);
+        flowAckFrame = 0;
+      }
+      if (flowAckTimer) {
+        window.clearTimeout(flowAckTimer);
+        flowAckTimer = 0;
+      }
+    };
+    const scheduleFlowAck = () => {
+      if (disposed || !ready || !socketOpen() || ackedFlowBytes <= 0 || flowAckFrame || flowAckTimer) {
+        return;
+      }
+      const sendFlow = () => {
+        flowAckFrame = 0;
+        flowAckTimer = 0;
+        if (!disposed && ready && socketOpen() && ackedFlowBytes > 0) {
+          if (sendJson({ type: "flow", bytes: ackedFlowBytes })) {
+            ackedFlowBytes = 0;
+          }
+        }
+      };
+      const visible = active && document.visibilityState === "visible";
+      if (visible && typeof window.requestAnimationFrame === "function") {
+        flowAckFrame = window.requestAnimationFrame(() => {
+          flowAckFrame = 0;
+          if (disposed || !ready || !socketOpen() || ackedFlowBytes <= 0) return;
+          flowAckTimer = window.setTimeout(sendFlow, 0);
+        });
+      } else {
+        flowAckTimer = window.setTimeout(sendFlow, 16);
+      }
+    };
     let stableTimer = 0;
     let socketDrainTimer = 0;
     let outputFlushTimer = 0;
@@ -95,34 +140,12 @@ window.T1000TerminalSession = (() => {
       isController: () => active && ready && mine && socketOpen() && !archiveMode && streamAllowed(),
       uploadImageUrl: () => appPath(`/_termdeck/api/v1/windows/${encodeURIComponent(windowSlug)}/panes/${encodeURIComponent(paneId)}/clipboard-image`),
     });
-    const recordingControls = document.createElement("div");
-    const recordingButton = document.createElement("button");
-    recordingButton.textContent = "Saved output";
-    recordingButton.type = "button";
-    const recordingSelect = document.createElement("select");
-    recordingSelect.setAttribute("aria-label", "Saved output generation");
-    recordingSelect.hidden = true;
-    const liveButton = document.createElement("button");
-    liveButton.textContent = "Live terminal";
-    liveButton.type = "button";
-    liveButton.hidden = true;
-    recordingControls.append(recordingButton, recordingSelect, liveButton);
-    host.before(recordingControls);
-    recordingButton.addEventListener("click", () => showRecording());
-    recordingSelect.addEventListener("change", () => showRecording(recordingSelect.value));
-    liveButton.addEventListener("click", () => {
-      archiveRequest += 1;
-      archiveMode = false;
-      liveButton.hidden = true;
-      setOverlay("");
-      connect();
-    });
+    const hideRecordingControls = () => {};
 
     async function showRecording(selectedGeneration) {
       const request = ++archiveRequest;
       archiveMode = true;
       retireStream("viewing saved output");
-      liveButton.hidden = !streamAllowed();
       setStatus("Loading saved output…", "recovery");
       let generation = selectedGeneration;
       let offset = 8;
@@ -139,15 +162,6 @@ window.T1000TerminalSession = (() => {
             || !Number.isSafeInteger(page.next_offset) || page.next_offset < offset) throw new Error("Invalid saved output response.");
           generation = page.generation;
           if (offset === 8) {
-            recordingSelect.replaceChildren();
-            for (const name of page.generations || [generation]) {
-              const option = document.createElement("option");
-              option.value = name;
-              option.textContent = name;
-              recordingSelect.append(option);
-            }
-            recordingSelect.value = generation;
-            recordingSelect.hidden = false;
             // Wait for pending live writes before the first archived reset.
             flushTerminalOutput();
             await outputChain;
@@ -211,12 +225,16 @@ window.T1000TerminalSession = (() => {
       mine = false;
       controlEpoch = null;
       focusPending = false;
+      cancelFlowAckTimer();
+      lastSentHover = null;
+      ackedFlowBytes = 0;
       focusRequested = false;
       window.clearTimeout(reconnectTimer);
       window.clearTimeout(helloTimer);
       window.clearTimeout(stableTimer);
       window.clearTimeout(socketDrainTimer);
       window.clearTimeout(inputBatchTimer);
+      cancelMotionCoalesce();
       socketDrainTimer = 0;
       inputBatchTimer = 0;
       if (inFlight.size || queue.length || batchBytes) {
@@ -248,13 +266,15 @@ window.T1000TerminalSession = (() => {
         if (!wasAllowed || targetChanged) {
           archiveRequest += 1;
           archiveMode = false;
-          liveButton.hidden = true;
+          hideRecordingControls();
           if (wasAllowed && targetChanged) retireStream("saved terminal target changed");
           recoveryInputNotice = "";
           reconnectAttempt = 0;
           window.clearTimeout(reconnectTimer);
           setOverlay("");
           connect();
+        } else if (!archiveMode) {
+          hideRecordingControls();
         }
         return;
       }
@@ -510,11 +530,51 @@ window.T1000TerminalSession = (() => {
       }
     }
 
-    function enqueue(bytes) {
-      if (!streamAllowed()) return;
-      if (!active || !(bytes instanceof Uint8Array) || bytes.length === 0 || disposed) {
-        return;
+    function classifySgrMouseMotion(bytes) {
+      // Single SGR mouse motion sequence: ESC [ < Cb ; Cx ; Cy M
+      if (bytes.length < 9 || bytes.length > 24 || bytes[0] !== 0x1b || bytes[1] !== 0x5b
+          || bytes[2] !== 0x3c || bytes[bytes.length - 1] !== 0x4d) {
+        return 0;
       }
+      let cb = 0;
+      let idx = 3;
+      let digits = 0;
+      while (idx < bytes.length - 1) {
+        const ch = bytes[idx];
+        if (ch >= 0x30 && ch <= 0x39) {
+          cb = cb * 10 + (ch - 0x30);
+          digits += 1;
+          idx += 1;
+          continue;
+        }
+        if (ch === 0x3b) break;
+        return 0;
+      }
+      if (!digits || idx >= bytes.length - 1 || bytes[idx] !== 0x3b) return 0;
+      let semis = 0;
+      for (let i = idx; i < bytes.length - 1; i += 1) {
+        const ch = bytes[i];
+        if (ch === 0x3b) semis += 1;
+        else if (ch < 0x30 || ch > 0x39) return 0;
+      }
+      if (semis !== 2 || (cb & 32) === 0) return 0;
+      return (cb & 3) === 3 ? 1 : 2;
+    }
+
+    function cancelMotionCoalesce() {
+      if (hoverTimer) {
+        window.clearTimeout(hoverTimer);
+        hoverTimer = 0;
+      }
+      if (dragFrame) {
+        window.cancelAnimationFrame(dragFrame);
+        dragFrame = 0;
+      }
+      pendingHover = null;
+      pendingDrag = null;
+    }
+
+    function enqueueImmediate(bytes) {
       if (queuedBytes + bytes.length > MAX_PENDING_BYTES) {
         setOverlay("Terminal input queue is full. Wait for the remote terminal to catch up.");
         return;
@@ -540,6 +600,81 @@ window.T1000TerminalSession = (() => {
       }
     }
 
+    function flushPendingMotion(dispatch = true) {
+      const hover = pendingHover;
+      const drag = pendingDrag;
+      cancelMotionCoalesce();
+      lastSentHover = null;
+      if (!active || disposed || !streamAllowed()) return;
+      if (hover) enqueueImmediate(hover);
+      if (drag) enqueueImmediate(drag);
+      if (dispatch && (hover || drag)) flushInputBatch(true);
+    }
+
+    function bytesEqual(a, b) {
+      if (!a || !b || a.length !== b.length) return false;
+      for (let i = 0; i < a.length; i += 1) if (a[i] !== b[i]) return false;
+      return true;
+    }
+
+    function enqueue(bytes) {
+      if (!streamAllowed()) return;
+      if (!active || !(bytes instanceof Uint8Array) || bytes.length === 0 || disposed) {
+        return;
+      }
+      const motionKind = classifySgrMouseMotion(bytes);
+      if (motionKind === 1) {
+        if (pendingDrag) flushPendingMotion(false);
+        if (bytesEqual(bytes, pendingHover || lastSentHover)) return;
+        pendingHover = bytes;
+        if (!hoverTimer) {
+          const fireHover = () => {
+            hoverTimer = 0;
+            const latest = pendingHover;
+            pendingHover = null;
+            if (!latest || !active || disposed || !streamAllowed()) return;
+            if (inFlight.size > 0 || queue.length > 0 || batchBytes > 0) {
+              pendingHover = latest;
+              hoverTimer = window.setTimeout(fireHover, HOVER_COALESCE_MS);
+              return;
+            }
+            lastSentHover = latest;
+            enqueueImmediate(latest);
+          };
+          hoverTimer = window.setTimeout(fireHover, HOVER_COALESCE_MS);
+        }
+        return;
+      }
+      if (motionKind === 2) {
+        if (pendingHover) flushPendingMotion(false);
+        pendingDrag = bytes;
+        if (!dragFrame) {
+          dragFrame = window.requestAnimationFrame(() => {
+            dragFrame = 0;
+            const latest = pendingDrag;
+            pendingDrag = null;
+            if (latest && active && !disposed && streamAllowed()) enqueueImmediate(latest);
+          });
+        }
+        return;
+      }
+      const isMouseSeq = bytes.length >= 6 && bytes[0] === 0x1b && bytes[1] === 0x5b
+        && (bytes[2] === 0x3c || bytes[2] === 0x4d);
+      if (isMouseSeq) {
+        if (pendingHover || pendingDrag) flushPendingMotion(false);
+      } else {
+        lastKeyInputAt = perfNow();
+        if (pendingHover) {
+          window.clearTimeout(hoverTimer);
+          hoverTimer = 0;
+          pendingHover = null;
+        }
+        if (pendingDrag) flushPendingMotion(false);
+      }
+      lastSentHover = null;
+      enqueueImmediate(bytes);
+    }
+
     function dispatchWheelBatch(dispatch) {
       const reports = [];
       wheelBatch = reports;
@@ -563,6 +698,7 @@ window.T1000TerminalSession = (() => {
       if (!streamAllowed()) return;
       if (!active || !ready || !mine || !socketOpen() || disposed || !(bytes instanceof Uint8Array)
           || !bytes.length || bytes.length > (type === 2 ? 512 : 32) || queuedBytes + bytes.length > MAX_PENDING_BYTES) return false;
+      if (pendingHover || pendingDrag) flushPendingMotion(false);
       flushInputBatch(true);
       if (queue.length || inFlight.size >= MAX_IN_FLIGHT_FRAMES
           || socket.bufferedAmount > MAX_SOCKET_BUFFERED_BYTES) return false;
@@ -610,7 +746,15 @@ window.T1000TerminalSession = (() => {
           const done = () => {
             outputWrites -= 1;
             pendingOutputBytes = Math.max(0, pendingOutputBytes - bytes);
+            if (!disposed && generation === outputGeneration && ready && socketOpen()) {
+              ackedFlowBytes += bytes;
+              scheduleFlowAck();
+            }
             resolve();
+            if (!disposed && outputBytes > 0) {
+              const interactiveEcho = (perfNow() - lastKeyInputAt) < 120;
+              scheduleOutputFlush(!interactiveEcho);
+            }
           };
           if (disposed || generation !== outputGeneration) {
             done();
@@ -622,12 +766,22 @@ window.T1000TerminalSession = (() => {
       return outputChain;
     }
 
-    function scheduleOutputFlush() {
+    function scheduleOutputFlush(deferToFrame = false) {
       if (disposed || outputBytes === 0 || outputAnimationFrame || outputFlushTimer) {
         return;
       }
+      if (outputWrites > 0 && outputBytes < MAX_OUTPUT_BATCH_BYTES) {
+        return;
+      }
       const visible = active && document.visibilityState === "visible";
-      if (outputBytes >= MAX_OUTPUT_BATCH_BYTES || (visible && outputWrites === 0 && outputBytes <= 32768)) {
+      const interactiveEcho = (perfNow() - lastKeyInputAt) < 120;
+      if (
+        outputBytes >= MAX_OUTPUT_BATCH_BYTES
+        || (visible && outputWrites === 0 && (
+          (!deferToFrame && outputBytes <= 4096)
+          || (interactiveEcho && outputBytes <= 32768)
+        ))
+      ) {
         flushTerminalOutput();
         return;
       }
@@ -649,6 +803,8 @@ window.T1000TerminalSession = (() => {
       flushTerminalOutput();
       outputGeneration += 1;
       outputBackpressured = false;
+      cancelFlowAckTimer();
+      ackedFlowBytes = 0;
       const generation = outputGeneration;
       outputChain = outputChain.then(() => {
         if (!disposed && generation === outputGeneration) {
@@ -832,7 +988,7 @@ window.T1000TerminalSession = (() => {
       const hasBox = host.clientWidth > 0 && host.clientHeight > 0;
       const dimensions = boundedGeometry((active || hasBox) ? terminalApi.fit() : lastViewportGeometry || terminalApi.dimensions());
       lastViewportGeometry = dimensions;
-      const hello = { type: "hello", cols: dimensions.cols, rows: dimensions.rows };
+      const hello = { type: "hello", cols: dimensions.cols, rows: dimensions.rows, flow: true };
       if (!active) hello.warm = true;
       candidate.send(JSON.stringify(hello));
       helloTimer = window.setTimeout(() => {
@@ -868,6 +1024,9 @@ window.T1000TerminalSession = (() => {
       mine = false;
       controlEpoch = null;
       focusPending = false;
+      cancelFlowAckTimer();
+      lastSentHover = null;
+      ackedFlowBytes = 0;
       setStatus("Connecting…", "connecting");
       lastViewportGeometry = boundedGeometry(terminalApi.fit());
       const generation = socketGeneration + 1;
@@ -1032,6 +1191,7 @@ window.T1000TerminalSession = (() => {
       setPaneState,
       showRecording,
       deactivate() {
+        flushPendingMotion(false);
         flushInputBatch(true);
         cancelPointerFocus();
         lastActiveSize = { w: host.clientWidth, h: host.clientHeight };
@@ -1046,6 +1206,9 @@ window.T1000TerminalSession = (() => {
         webglTimer = 0;
         terminalApi.deactivateWebgl?.();
         window.clearTimeout(reconnectTimer);
+        if (ready && socketOpen() && !archiveMode && streamAllowed()) {
+          sendJson({ type: "pause" });
+        }
       },
       activate() {
         if (disposed) return;
@@ -1069,7 +1232,11 @@ window.T1000TerminalSession = (() => {
         }
         if (outputBytes > 0) flushTerminalOutput();
         scheduleRenderer();
-        if (!socketOpen()) connect();
+        if (ready && socketOpen() && !archiveMode && streamAllowed()) {
+          sendJson({ type: "resume" });
+        } else if (!socketOpen()) {
+          connect();
+        }
       },
       dispose() {
         if (disposed) {
@@ -1077,7 +1244,6 @@ window.T1000TerminalSession = (() => {
         }
         disposed = true;
         archiveRequest += 1;
-        recordingControls.remove();
         clearViewportResize();
         observer.disconnect();
         window.clearTimeout(reconnectTimer);
@@ -1086,6 +1252,10 @@ window.T1000TerminalSession = (() => {
         window.clearTimeout(webglTimer);
         window.clearTimeout(helloTimer);
         window.clearTimeout(inputBatchTimer);
+        cancelMotionCoalesce();
+        cancelFlowAckTimer();
+        lastSentHover = null;
+        ackedFlowBytes = 0;
         window.clearTimeout(stableTimer);
         window.clearTimeout(socketDrainTimer);
         cancelOutputSchedule();

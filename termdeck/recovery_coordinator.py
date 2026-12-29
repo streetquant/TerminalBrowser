@@ -6,6 +6,7 @@ import fcntl
 import hashlib
 import math
 import os
+import random
 import shlex
 import sqlite3
 import socket
@@ -29,6 +30,21 @@ from .tmux_backend import TmuxError
 
 
 _NO_QUIESCENCE_OBSERVATION = object()
+_STORE_WRITE_RETRY_WINDOW = 10.0
+_STORE_BUSY_MARKERS = (
+    "database is locked",
+    "database table is locked",
+    "sqlite_busy",
+    "database is busy",
+)
+
+
+def _is_sqlite_busy_error(exc: BaseException) -> bool:
+    """Return whether an SQLite error is a transient lock/busy condition."""
+    if not isinstance(exc, sqlite3.OperationalError):
+        return False
+    message = str(exc).casefold()
+    return any(marker in message for marker in _STORE_BUSY_MARKERS)
 
 
 @dataclass(frozen=True)
@@ -897,13 +913,38 @@ class RecoveryCoordinator:
         connection = getattr(store, "conn", None)
         if connection is None:
             raise _AdmissionUnavailable("session store has no atomic connection")
-        try:
-            connection.execute("BEGIN IMMEDIATE")
-        except sqlite3.Error as exc:
-            raise _AdmissionUnavailable(
-                f"session store admission transaction unavailable: {exc}"
-            ) from exc
-        return connection
+        # An already-open transaction is never retried: a busy error there could
+        # be a leaked transaction, and blind retries would mask it.
+        if getattr(connection, "in_transaction", False):
+            try:
+                connection.execute("BEGIN IMMEDIATE")
+            except sqlite3.Error as exc:
+                raise _AdmissionUnavailable(
+                    f"session store admission transaction unavailable: {exc}"
+                ) from exc
+            return connection
+        deadline = time.monotonic() + _STORE_WRITE_RETRY_WINDOW
+        delay = 0.05
+        while True:
+            try:
+                connection.execute("BEGIN IMMEDIATE")
+                return connection
+            except sqlite3.OperationalError as exc:
+                if (not _is_sqlite_busy_error(exc)
+                        or getattr(connection, "in_transaction", False)
+                        or time.monotonic() >= deadline):
+                    raise _AdmissionUnavailable(
+                        f"session store admission transaction unavailable: {exc}"
+                    ) from exc
+                remaining = deadline - time.monotonic()
+                sleep_for = min(remaining, delay * (0.5 + random.random()))
+                if sleep_for > 0:
+                    time.sleep(sleep_for)
+                delay = min(0.5, delay * 2.0)
+            except sqlite3.Error as exc:
+                raise _AdmissionUnavailable(
+                    f"session store admission transaction unavailable: {exc}"
+                ) from exc
 
     @staticmethod
     def _rollback_store_write(connection) -> None:

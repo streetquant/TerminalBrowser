@@ -31,6 +31,38 @@ from .tmux_backend import TmuxBackend
 
 _ATTEMPT_SCHEMA = "termdeck.startup-recovery-attempts.v2"
 _DIGEST = re.compile(r"[0-9a-f]{64}\Z")
+_TRANSIENT_RETRY_LIMIT = 3
+_TRANSIENT_ERROR_MARKERS = (
+    "database is locked",
+    "database table is locked",
+    "sqlite_busy",
+    "database is busy",
+    "admission transaction unavailable",
+)
+
+
+def _is_transient_store_error(detail: object) -> bool:
+    """Classify SQLite lock/busy admission failures as retryable."""
+    if not isinstance(detail, str):
+        return False
+    lowered = detail.casefold()
+    return any(marker in lowered for marker in _TRANSIENT_ERROR_MARKERS)
+
+
+def _record_transient_failure(entry: dict[str, object]) -> bool:
+    """Keep a transient failure retryable while its bounded budget remains."""
+    retries = entry.get("transient_retries", 0)
+    if type(retries) is not int or retries < 0:
+        retries = 0
+    if retries < _TRANSIENT_RETRY_LIMIT:
+        entry["state"] = "pending"
+        entry["retryable"] = True
+        entry["transient_retries"] = retries
+        return True
+    entry["state"] = "failed"
+    entry["retryable"] = False
+    entry["transient_retries"] = _TRANSIENT_RETRY_LIMIT
+    return False
 
 
 class StartupRecoveryError(RuntimeError):
@@ -113,6 +145,10 @@ def _load_attempts(path: Path, boot: str) -> dict[str, dict[str, object]]:
             if (type(entry.get("interrupted_retries", 0)) is not int
                     or not 0 <= entry.get("interrupted_retries", 0) <= 1):
                 raise StartupRecoveryError("startup recovery retry budget is invalid")
+            if (type(entry.get("transient_retries", 0)) is not int
+                    or not 0 <= entry.get("transient_retries", 0) <= _TRANSIENT_RETRY_LIMIT
+                    or ("retryable" in entry and not isinstance(entry["retryable"], bool))):
+                raise StartupRecoveryError("startup recovery retry budget is invalid")
     else:
         raise StartupRecoveryError("startup recovery attempt record is invalid")
     return dict(attempts) if payload.get("boot_id") == boot else {}
@@ -192,7 +228,9 @@ def recover_saved_terminals(store, backend, *, runtime_root: Path,
     Live panes receive no input or lifecycle action. Previously ready attempts
     may recover after their owner disappears and the pane is authoritatively
     lost. Interrupted attempts have one automatic quiescent retry per input and
-    boot. Failed/legacy attempts still require exact operator selection.
+    boot. Transient SQLite lock/busy failures remain pending for a bounded
+    number of automatic quiescent retries. Failed/legacy attempts still require
+    exact operator selection.
     """
     if (not math.isfinite(overall_timeout) or overall_timeout <= 0
             or not math.isfinite(readiness_timeout) or readiness_timeout <= 0):
@@ -231,8 +269,21 @@ def recover_saved_terminals(store, backend, *, runtime_root: Path,
                 if result.error:
                     item["reason"] = "recovery-failed"
                     item["detail_sha256"] = hashlib.sha256(result.error.encode()).hexdigest()
+                entry = attempts[result.session_id]
+                if result.state == "ready":
+                    entry["state"] = "ready"
+                    entry["retryable"] = False
+                    entry["transient_retries"] = 0
+                elif result.error and _is_transient_store_error(result.error):
+                    if _record_transient_failure(entry):
+                        item["state"] = "pending"
+                        item["reason"] = "recovery-retryable"
+                    else:
+                        entry["state"] = "failed"
+                else:
+                    entry["state"] = "failed"
+                    entry["retryable"] = False
                 outcomes[result.session_id] = item
-                attempts[result.session_id]["state"] = "ready" if result.state == "ready" else "failed"
                 try:
                     _save_attempts(attempts_path, boot, attempts)
                 except Exception:
@@ -315,23 +366,41 @@ def recover_saved_terminals(store, backend, *, runtime_root: Path,
                 digest = _input_digest(record)
                 entry = attempts.get(record.id)
                 interrupted_retries = 0
+                transient_retries = 0
+                retryable = False
                 if entry is not None and entry["digest"] == digest:
                     interrupted_retries = entry.get("interrupted_retries", 0)
-                    interrupted = entry["state"] == "pending" and interrupted_retries < 1
-                    if not (retry_quiescent or entry["state"] == "ready" or interrupted) or not _retry_is_quiescent(
+                    transient_retries = entry.get("transient_retries", 0)
+                    retryable = bool(entry.get("retryable", False))
+                    transient_retry = (entry["state"] == "pending" and retryable
+                                       and transient_retries < _TRANSIENT_RETRY_LIMIT
+                                       and not retry_quiescent)
+                    interrupted = (entry["state"] == "pending" and not retryable
+                                   and interrupted_retries < 1)
+                    if not (retry_quiescent or entry["state"] == "ready"
+                            or interrupted or transient_retry) or not _retry_is_quiescent(
                         record, entry, digest, boot, store, backend, coordinator
                     ):
                         outcomes[record.id] = {"id": record.id, "state": "blocked",
                                               "reason": "already-attempted-this-boot",
                                               "attempt_state": entry["state"]}
                         continue
-                    if interrupted and not retry_quiescent:
-                        interrupted_retries += 1
-                    elif entry["state"] == "ready":
-                        interrupted_retries = 0
+                    if transient_retry:
+                        transient_retries += 1
+                        retryable = False
+                    else:
+                        retryable = False
+                        if retry_quiescent or entry["state"] != "pending":
+                            transient_retries = 0
+                        if interrupted and not retry_quiescent:
+                            interrupted_retries += 1
+                        elif entry["state"] == "ready":
+                            interrupted_retries = 0
                 with condition:
                     attempts[record.id] = {"digest": digest, "state": "pending",
-                                          "interrupted_retries": interrupted_retries, **owner}
+                                          "interrupted_retries": interrupted_retries,
+                                          "transient_retries": transient_retries,
+                                          "retryable": retryable, **owner}
                     _save_attempts(attempts_path, boot, attempts)
                     pending.add(record.id)
                 try:
@@ -345,9 +414,15 @@ def recover_saved_terminals(store, backend, *, runtime_root: Path,
                             pending.discard(record.id)
                 except Exception as exc:
                     with condition:
-                        outcomes[record.id] = {"id": record.id, "state": "failed",
-                            "reason": "submission-failed", "error_type": type(exc).__name__}
-                        attempts[record.id]["state"] = "failed"
+                        if (_is_transient_store_error(str(exc))
+                                and _record_transient_failure(attempts[record.id])):
+                            outcomes[record.id] = {"id": record.id, "state": "pending",
+                                "reason": "recovery-retryable", "error_type": type(exc).__name__}
+                        else:
+                            outcomes[record.id] = {"id": record.id, "state": "failed",
+                                "reason": "submission-failed", "error_type": type(exc).__name__}
+                            attempts[record.id]["state"] = "failed"
+                            attempts[record.id]["retryable"] = False
                         _save_attempts(attempts_path, boot, attempts)
                         pending.discard(record.id)
             queue_deadline = min(deadline, time.monotonic()

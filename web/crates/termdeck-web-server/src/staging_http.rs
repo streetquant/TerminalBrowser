@@ -2,25 +2,21 @@ use super::*;
 use termdeck_web_auth::{SecretKind, digest_validated_secret};
 
 pub(crate) async fn operate(
-    State(state): State<AppState>,
-    context: Option<Extension<SessionContext>>,
+    state: AppState,
+    context: Option<SessionContext>,
     request: Request,
 ) -> Response {
-    let (Some(auth), Some(Extension(session))) = (state.auth.as_ref(), context) else {
+    let (Some(auth), Some(session)) = (state.auth.as_ref(), context) else {
         return forbidden_response("authentication is required");
     };
-    if request
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        != Some("application/json")
-    {
+    let headers = HeaderMap::from_web_request(&request);
+    if headers.get("content-type") != Some("application/json") {
         return json_response(
             StatusCode::BAD_REQUEST,
             &serde_json::json!({"ok":false,"error":"JSON required"}),
         );
     }
-    let key = match machine_http::credential(request.headers()) {
+    let key = match machine_http::credential(&headers) {
         Ok(v) => v,
         Err(e) => return machine_http::machine_error(e),
     };
@@ -36,16 +32,13 @@ pub(crate) async fn operate(
     let Some(auth_dir) = login.database_path().parent() else {
         return forbidden_response("authentication unavailable");
     };
-    let bytes = match axum::body::to_bytes(request.into_body(), 380 * 1024).await {
-        Ok(v) => v,
-        Err(_) => {
-            return json_response(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                &serde_json::json!({"ok":false,"error":"request too large"}),
-            );
-        }
-    };
-    let body: serde_json::Value = match serde_json::from_slice(&bytes) {
+    if request.body.len() > 380 * 1024 {
+        return json_response(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            &serde_json::json!({"ok":false,"error":"request too large"}),
+        );
+    }
+    let body: serde_json::Value = match serde_json::from_slice(&request.body) {
         Ok(v) => v,
         Err(_) => {
             return json_response(

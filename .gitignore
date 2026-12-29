@@ -56,3 +56,5 @@ codex-session-id.txt
 .br-workspace-guard/
 omp-session-*.html
 opencode-user-prompt.md
+
+web/crates/termdeck-osc52-relay/target/

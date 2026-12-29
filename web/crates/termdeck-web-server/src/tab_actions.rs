@@ -1,3 +1,7 @@
+use asupersync::io::{AsyncReadExt, AsyncWriteExt};
+use asupersync::process::{Command, Stdio};
+use asupersync::sync::Semaphore;
+use asupersync::time::{timeout, wall_now};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::error::Error;
@@ -6,10 +10,6 @@ use std::fmt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::process::Command;
-use tokio::sync::Semaphore;
-use tokio::time::timeout;
 
 pub const MAX_TAB_NAME_BYTES: usize = 256;
 pub const MAX_TAB_CWD_BYTES: usize = 8 * 1024;
@@ -199,9 +199,11 @@ impl TabActionService {
         if encoded.len() > 384 * 1024 {
             return Err(TabActionError::InvalidCommand);
         }
-        let _permit = Arc::clone(&self.operation_slots)
-            .try_acquire_owned()
+        let _permit = self
+            .operation_slots
+            .try_acquire(1)
             .map_err(|_| TabActionError::Busy)?;
+        let cx = crate::current_cx();
         let mut command = Command::new(self.executable.as_ref());
         command
             .arg("client-files")
@@ -209,32 +211,41 @@ impl TabActionService {
             .arg(self.database_path.as_ref())
             .arg("--auth-dir")
             .arg(auth_dir)
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
             .kill_on_drop(true);
-        let mut child = command.spawn()?;
-        let Some(mut input) = child.stdin.take() else {
+        let mut child = command.spawn().map_err(process_io_error)?;
+        let Some(mut input) = child.stdin() else {
             return Err(TabActionError::InvalidCommand);
         };
-        let Some(output) = child.stdout.take() else {
+        let Some(mut output) = child.stdout() else {
             return Err(TabActionError::InvalidCommand);
         };
-        timeout(self.command_timeout, async {
+        timeout(wall_now(), self.command_timeout, async {
             input.write_all(&encoded).await?;
             drop(input);
             let mut bytes = Vec::new();
-            output
-                .take((MAX_TAB_ACTION_OUTPUT_BYTES + 1) as u64)
-                .read_to_end(&mut bytes)
-                .await?;
-            if bytes.len() > MAX_TAB_ACTION_OUTPUT_BYTES {
-                return Err(TabActionError::OutputTooLarge {
-                    actual: bytes.len(),
-                    maximum: MAX_TAB_ACTION_OUTPUT_BYTES,
-                });
+            let mut chunk = [0_u8; 8_192];
+            loop {
+                let read = output.read(&mut chunk).await?;
+                if read == 0 {
+                    break;
+                }
+                bytes.extend_from_slice(&chunk[..read]);
+                if bytes.len() > MAX_TAB_ACTION_OUTPUT_BYTES {
+                    return Err(TabActionError::OutputTooLarge {
+                        actual: bytes.len(),
+                        maximum: MAX_TAB_ACTION_OUTPUT_BYTES,
+                    });
+                }
             }
-            if !child.wait().await?.success() {
+            if !child
+                .wait_async(&cx)
+                .await
+                .map_err(process_io_error)?
+                .success()
+            {
                 return Err(TabActionError::InvalidCommand);
             }
             Ok(serde_json::from_slice(&bytes)?)
@@ -453,14 +464,17 @@ impl TabActionService {
     }
 
     async fn run(&self, arguments: &[OsString]) -> Result<Value, TabActionError> {
-        let _permit = Arc::clone(&self.operation_slots)
-            .try_acquire_owned()
+        let _permit = self
+            .operation_slots
+            .try_acquire(1)
             .map_err(|_| TabActionError::Busy)?;
+        let cx = crate::current_cx();
         let mut command = Command::new(self.executable.as_ref());
         command.args(arguments).kill_on_drop(true);
-        let output = timeout(self.command_timeout, command.output())
+        let output = timeout(wall_now(), self.command_timeout, command.output_async(&cx))
             .await
-            .map_err(|_| TabActionError::Timeout)??;
+            .map_err(|_| TabActionError::Timeout)?
+            .map_err(process_io_error)?;
         let total = output.stdout.len().checked_add(output.stderr.len()).ok_or(
             TabActionError::OutputTooLarge {
                 actual: usize::MAX,
@@ -505,14 +519,16 @@ fn validate_cwd(value: &str) -> Result<(), TabActionError> {
     Ok(())
 }
 
+fn process_io_error(error: asupersync::process::ProcessError) -> std::io::Error {
+    std::io::Error::other(error.to_string())
+}
+
 async fn validate_cwd_async(value: &str) -> Result<(), TabActionError> {
     validate_text(value, MAX_TAB_CWD_BYTES, false).map_err(|_| TabActionError::InvalidCwd)?;
     let path = PathBuf::from(value);
     validate_absolute_path(&path, "working directory").map_err(|_| TabActionError::InvalidCwd)?;
     let owned = value.to_owned();
-    tokio::task::spawn_blocking(move || validate_cwd(&owned))
-        .await
-        .map_err(|_| TabActionError::InvalidCwd)?
+    asupersync::runtime::spawn_blocking(move || validate_cwd(&owned)).await
 }
 
 fn validate_identity(value: &str) -> Result<(), TabActionError> {
@@ -557,8 +573,7 @@ mod tests {
             std::time::Duration::from_secs(1),
         )
         .unwrap_or_else(|error| panic!("fixture: {error}"));
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
             .build()
             .unwrap_or_else(|error| panic!("runtime: {error}"));
         runtime.block_on(async {
@@ -588,8 +603,7 @@ mod tests {
             std::time::Duration::from_secs(1),
         )
         .unwrap_or_else(|error| panic!("fixture: {error}"));
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
             .build()
             .unwrap_or_else(|error| panic!("runtime: {error}"));
         runtime.block_on(async {

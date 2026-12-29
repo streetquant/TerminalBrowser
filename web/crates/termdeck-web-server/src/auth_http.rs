@@ -1,4 +1,3 @@
-use axum::http::{HeaderMap, HeaderValue, header};
 use std::error::Error;
 use std::fmt;
 use std::sync::{Mutex, MutexGuard, OnceLock};
@@ -9,6 +8,74 @@ use termdeck_web_auth::{
     VerifiedOwnerPassword, rate_subject_digest, validate_secret,
 };
 use zeroize::Zeroizing;
+
+/// Lightweight multi-valued HTTP header map preserving duplicate wire headers.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct HeaderMap {
+    entries: Vec<(String, String)>,
+}
+
+impl HeaderMap {
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert(&mut self, name: impl AsRef<str>, value: impl Into<String>) {
+        let key = name.as_ref().to_ascii_lowercase();
+        self.entries.retain(|(existing, _)| existing != &key);
+        self.entries.push((key, value.into()));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn append(&mut self, name: impl AsRef<str>, value: impl Into<String>) {
+        let key = name.as_ref().to_ascii_lowercase();
+        self.entries.push((key, value.into()));
+    }
+
+    #[must_use]
+    pub(crate) fn contains_key(&self, name: &str) -> bool {
+        self.entries
+            .iter()
+            .any(|(existing, _)| existing.eq_ignore_ascii_case(name))
+    }
+
+    #[must_use]
+    pub(crate) fn get(&self, name: &str) -> Option<&str> {
+        self.entries
+            .iter()
+            .find(|(existing, _)| existing.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
+
+    pub(crate) fn get_all<'a, 'b>(
+        &'a self,
+        name: &'b str,
+    ) -> impl Iterator<Item = &'a str> + use<'a, 'b> {
+        self.entries
+            .iter()
+            .filter(move |(existing, _)| existing.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
+
+    #[must_use]
+    pub(crate) fn from_web_request(request: &asupersync::web::extract::Request) -> Self {
+        if let Some(preserved) = request.extensions.get_typed::<Self>() {
+            return preserved.clone();
+        }
+        let mut map = Self {
+            entries: Vec::with_capacity(request.headers.len()),
+        };
+        for (name, value) in &request.headers {
+            map.entries.push((name.to_ascii_lowercase(), value.clone()));
+        }
+        map
+    }
+}
 
 pub const PAIRING_PATH: &str = "/_termdeck/pair";
 pub const SETUP_PATH: &str = "/_termdeck/setup";
@@ -135,7 +202,10 @@ impl HttpAuth {
         context: &SessionContext,
         wall_clock_ms: u64,
     ) -> Option<Result<(), HttpAuthError>> {
-        match self.store.require_context_cached_or_none(context, wall_clock_ms) {
+        match self
+            .store
+            .require_context_cached_or_none(context, wall_clock_ms)
+        {
             Ok(Some(Ok(()))) => Some(Ok(())),
             Ok(Some(Err(error))) => Some(Err(HttpAuthError::Auth(error))),
             Ok(None) => None,
@@ -202,20 +272,18 @@ impl HttpAuth {
             Ok(None) => return Some(Err(HttpAuthError::CsrfRejected)),
             Err(error) => return Some(Err(error)),
         };
-        let Ok(header_value) = header_value.to_str() else {
-            return Some(Err(HttpAuthError::CsrfRejected));
-        };
         if cookie.as_str() != header_value {
             return Some(Err(HttpAuthError::CsrfRejected));
         }
-        match self
-            .store
-            .verify_csrf_cached_or_none(context.session_id(), header_value, wall_clock_ms)
-        {
+        match self.store.verify_csrf_cached_or_none(
+            context.session_id(),
+            header_value,
+            wall_clock_ms,
+        ) {
             Ok(Some(Ok(()))) => Some(Ok(())),
-            Ok(Some(Err(AuthError::CsrfMismatch | AuthError::Unauthenticated | AuthError::Secret(_)))) => {
-                Some(Err(HttpAuthError::CsrfRejected))
-            }
+            Ok(Some(Err(
+                AuthError::CsrfMismatch | AuthError::Unauthenticated | AuthError::Secret(_),
+            ))) => Some(Err(HttpAuthError::CsrfRejected)),
             Ok(Some(Err(error))) => Some(Err(HttpAuthError::Auth(error))),
             Ok(None) => None,
             Err(AuthError::CsrfMismatch | AuthError::Unauthenticated | AuthError::Secret(_)) => {
@@ -353,9 +421,6 @@ impl HttpAuth {
             cookie_value(headers, self.csrf_cookie_name())?.ok_or(HttpAuthError::CsrfRejected)?;
         let header_value =
             one_header(headers, CSRF_HEADER_NAME)?.ok_or(HttpAuthError::CsrfRejected)?;
-        let header_value = header_value
-            .to_str()
-            .map_err(|_| HttpAuthError::CsrfRejected)?;
         if cookie.as_str() != header_value {
             return Err(HttpAuthError::CsrfRejected);
         }
@@ -375,7 +440,7 @@ impl HttpAuth {
         &self,
         session: &AuthenticatedSession,
         wall_clock_ms: u64,
-    ) -> Result<[HeaderValue; 2], HttpAuthError> {
+    ) -> Result<[String; 2], HttpAuthError> {
         let now_ms = self.now_ms(wall_clock_ms)?;
         let remaining_ms = session.expires_at_ms().saturating_sub(now_ms);
         if remaining_ms == 0 {
@@ -399,7 +464,7 @@ impl HttpAuth {
         Ok([session_cookie, csrf_cookie])
     }
 
-    pub fn clearing_cookie_headers(&self) -> Result<[HeaderValue; 2], HttpAuthError> {
+    pub fn clearing_cookie_headers(&self) -> Result<[String; 2], HttpAuthError> {
         let session = clear_cookie(self.session_cookie_name(), true, self.secure_cookies)?;
         let csrf = clear_cookie(self.csrf_cookie_name(), false, self.secure_cookies)?;
         Ok([session, csrf])
@@ -508,8 +573,8 @@ impl HttpAuth {
 fn one_header<'a>(
     headers: &'a HeaderMap,
     name: &'static str,
-) -> Result<Option<&'a HeaderValue>, HttpAuthError> {
-    let mut values = headers.get_all(name).iter();
+) -> Result<Option<&'a str>, HttpAuthError> {
+    let mut values = headers.get_all(name);
     let first = values.next();
     if values.next().is_some() {
         return Err(HttpAuthError::MalformedHeader);
@@ -523,14 +588,13 @@ fn cookie_value(
 ) -> Result<Option<Zeroizing<String>>, HttpAuthError> {
     let mut total = 0_usize;
     let mut found: Option<Zeroizing<String>> = None;
-    for value in headers.get_all(header::COOKIE).iter() {
+    for value in headers.get_all("cookie") {
         total = total
-            .checked_add(value.as_bytes().len())
+            .checked_add(value.len())
             .ok_or(HttpAuthError::MalformedCookie)?;
         if total > MAX_COOKIE_HEADER_BYTES {
             return Err(HttpAuthError::MalformedCookie);
         }
-        let value = value.to_str().map_err(|_| HttpAuthError::MalformedCookie)?;
         for pair in value.split(';') {
             let pair = pair.trim();
             let Some((key, value)) = pair.split_once('=') else {
@@ -561,7 +625,7 @@ fn format_cookie(
     max_age_seconds: u64,
     http_only: bool,
     secure: bool,
-) -> Result<HeaderValue, HttpAuthError> {
+) -> Result<String, HttpAuthError> {
     let mut cookie = format!("{name}={value}; Path=/; SameSite=Strict; Max-Age={max_age_seconds}");
     if http_only {
         cookie.push_str("; HttpOnly");
@@ -569,10 +633,13 @@ fn format_cookie(
     if secure {
         cookie.push_str("; Secure");
     }
-    HeaderValue::from_str(&cookie).map_err(|_| HttpAuthError::MalformedHeader)
+    if cookie.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(HttpAuthError::MalformedHeader);
+    }
+    Ok(cookie)
 }
 
-fn clear_cookie(name: &str, http_only: bool, secure: bool) -> Result<HeaderValue, HttpAuthError> {
+fn clear_cookie(name: &str, http_only: bool, secure: bool) -> Result<String, HttpAuthError> {
     let mut cookie = format!("{name}=; Path=/; SameSite=Strict; Max-Age=0");
     if http_only {
         cookie.push_str("; HttpOnly");
@@ -580,7 +647,10 @@ fn clear_cookie(name: &str, http_only: bool, secure: bool) -> Result<HeaderValue
     if secure {
         cookie.push_str("; Secure");
     }
-    HeaderValue::from_str(&cookie).map_err(|_| HttpAuthError::MalformedHeader)
+    if cookie.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(HttpAuthError::MalformedHeader);
+    }
+    Ok(cookie)
 }
 
 #[derive(Debug)]
@@ -662,10 +732,9 @@ impl From<termdeck_web_auth::SecretError> for HttpAuthError {
 #[cfg(test)]
 mod tests {
     use super::{
-        CSRF_HEADER_NAME, HttpAuth, HttpAuthError, INSECURE_CSRF_COOKIE, INSECURE_SESSION_COOKIE,
-        SECURE_CSRF_COOKIE, SECURE_SESSION_COOKIE,
+        CSRF_HEADER_NAME, HeaderMap, HttpAuth, HttpAuthError, INSECURE_CSRF_COOKIE,
+        INSECURE_SESSION_COOKIE, SECURE_CSRF_COOKIE, SECURE_SESSION_COOKIE,
     };
-    use axum::http::{HeaderMap, HeaderValue, header};
     use std::fs::{self, DirBuilder};
     use std::path::{Path, PathBuf};
     use termdeck_web_auth::{AuthLimits, AuthStore, RateLimitConfig};
@@ -734,19 +803,14 @@ mod tests {
         }
     }
 
-    fn cookie_headers(values: &[HeaderValue]) -> HeaderMap {
+    fn cookie_headers(values: &[String]) -> HeaderMap {
         let mut headers = HeaderMap::new();
         let joined = values
             .iter()
-            .filter_map(|value| value.to_str().ok())
             .filter_map(|value| value.split_once(';').map(|(pair, _rest)| pair))
             .collect::<Vec<_>>()
             .join("; ");
-        let value = match HeaderValue::from_str(&joined) {
-            Ok(value) => value,
-            Err(error) => panic!("invalid test cookie header: {error}"),
-        };
-        headers.insert(header::COOKIE, value);
+        headers.insert("cookie", joined);
         headers
     }
 
@@ -821,14 +885,8 @@ mod tests {
             Ok(value) => value,
             Err(error) => panic!("could not create cookies: {error}"),
         };
-        let session_text = match cookies[0].to_str() {
-            Ok(value) => value,
-            Err(error) => panic!("invalid session cookie: {error}"),
-        };
-        let csrf_text = match cookies[1].to_str() {
-            Ok(value) => value,
-            Err(error) => panic!("invalid CSRF cookie: {error}"),
-        };
+        let session_text = cookies[0].as_str();
+        let csrf_text = cookies[1].as_str();
         assert!(session_text.starts_with(INSECURE_SESSION_COOKIE));
         assert!(csrf_text.starts_with(INSECURE_CSRF_COOKIE));
         assert!(session_text.contains("HttpOnly"));
@@ -860,8 +918,8 @@ mod tests {
             Ok(value) => value,
             Err(error) => panic!("could not create cookies: {error}"),
         };
-        let session_text = cookies[0].to_str().unwrap_or("");
-        let csrf_text = cookies[1].to_str().unwrap_or("");
+        let session_text = cookies[0].as_str();
+        let csrf_text = cookies[1].as_str();
         assert!(session_text.starts_with(SECURE_SESSION_COOKIE));
         assert!(csrf_text.starts_with(SECURE_CSRF_COOKIE));
         assert!(session_text.contains("; Secure"));
@@ -896,11 +954,7 @@ mod tests {
             Err(error) => panic!("could not authenticate first session: {error}"),
         };
         let mut headers = cookie_headers(&first_cookies);
-        headers.insert(
-            CSRF_HEADER_NAME,
-            HeaderValue::from_str(second.csrf_secret().expose_secret())
-                .unwrap_or_else(|error| panic!("invalid test CSRF header: {error}")),
-        );
+        headers.insert(CSRF_HEADER_NAME, second.csrf_secret().expose_secret());
         assert!(matches!(
             auth.verify_csrf(&headers, &context, 21),
             Err(HttpAuthError::CsrfRejected)
@@ -911,11 +965,7 @@ mod tests {
             first.session_secret().expose_secret()
         );
         let mut duplicate_headers = HeaderMap::new();
-        duplicate_headers.insert(
-            header::COOKIE,
-            HeaderValue::from_str(&duplicate)
-                .unwrap_or_else(|error| panic!("invalid duplicate cookie header: {error}")),
-        );
+        duplicate_headers.insert("cookie", duplicate);
         assert!(matches!(
             auth.authenticate(&duplicate_headers, 22),
             Err(HttpAuthError::MalformedCookie)

@@ -1,0 +1,23 @@
+[workspace]
+
+[package]
+name = "termdeck-osc52-relay"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT"
+authors = ["t1000 contributors"]
+description = "Zero-copy Rust PTY OSC 52 clipboard relay for OpenCode v2 TUI"
+publish = false
+
+[dependencies]
+base64 = "0.22"
+libc = "0.2"
+
+[lints.rust]
+unsafe_code = "allow"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+expect_used = "deny"
+unwrap_used = "deny"

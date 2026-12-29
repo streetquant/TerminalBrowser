@@ -824,6 +824,13 @@ window.T1000TabChrome = (container, { sidebar = false, selectPane, runAction, op
         envelope?.window.panes.find(pane => pane.id === view.paneId) || {status: "unknown", hasTerminal: false}, options),
     });
     let warmTimers = [];
+    let lastUserActivityAt = 0;
+    const noteUserActivity = () => {
+      if (!disposed) lastUserActivityAt = Date.now();
+    };
+    shell.addEventListener("keydown", noteUserActivity, { capture: true, passive: true });
+    shell.addEventListener("pointerdown", noteUserActivity, { capture: true, passive: true });
+    shell.addEventListener("pointermove", noteUserActivity, { capture: true, passive: true });
     function clearWarmTimers() {
       for (const timer of warmTimers) window.clearTimeout(timer);
       warmTimers = [];
@@ -849,8 +856,16 @@ window.T1000TabChrome = (container, { sidebar = false, selectPane, runAction, op
           candidates.push(pane.id);
         }
       }
+      const attemptWarm = (id) => {
+        if (disposed || document.hidden) return;
+        if (Date.now() - lastUserActivityAt < 1500) {
+          warmTimers.push(window.setTimeout(() => attemptWarm(id), 1500));
+          return;
+        }
+        warmPane(id, false);
+      };
       candidates.slice(0, 2).forEach((id, order) => {
-        warmTimers.push(window.setTimeout(() => warmPane(id, false), 300 + order * 350));
+        warmTimers.push(window.setTimeout(() => attemptWarm(id), 1800 + order * 800));
       });
     }
     let refreshTimer = 0;
@@ -1376,19 +1391,52 @@ window.T1000TabChrome = (container, { sidebar = false, selectPane, runAction, op
       window.clearTimeout(refreshTimer);
       refreshTimer = window.setTimeout(() => refreshWindow(false), 100);
     });
-    const warmFromEvent = (event) => {
+    const HOVER_WARM_DELAY_MS = 200;
+    let hoverWarmTimer = 0;
+    let hoverWarmPaneId = "";
+    const cancelHoverWarm = () => {
+      if (hoverWarmTimer) {
+        window.clearTimeout(hoverWarmTimer);
+        hoverWarmTimer = 0;
+      }
+      hoverWarmPaneId = "";
+    };
+    const paneIdFromEvent = (event) => {
       const target = event.target instanceof Element
         ? event.target.closest(".workspace-tab-select[data-pane-id], .workspace-sidebar-tab[data-pane-id]")
         : null;
-      const paneId = target?.dataset?.paneId;
+      return target?.dataset?.paneId || "";
+    };
+    const warmFromPointerDown = (event) => {
+      cancelHoverWarm();
+      const paneId = paneIdFromEvent(event);
       if (paneId) warmPane(paneId, true);
     };
-    tabbar.addEventListener("pointerenter", warmFromEvent, true);
-    tabbar.addEventListener("pointerdown", warmFromEvent, true);
-    shell.addEventListener("pointerenter", warmFromEvent, true);
-    shell.addEventListener("pointerdown", warmFromEvent, true);
+    const warmFromPointerEnter = (event) => {
+      const paneId = paneIdFromEvent(event);
+      if (!paneId || paneId === hoverWarmPaneId) return;
+      cancelHoverWarm();
+      hoverWarmPaneId = paneId;
+      hoverWarmTimer = window.setTimeout(() => {
+        hoverWarmTimer = 0;
+        const targetId = hoverWarmPaneId;
+        hoverWarmPaneId = "";
+        if (!disposed && targetId) warmPane(targetId, true);
+      }, HOVER_WARM_DELAY_MS);
+    };
+    const cancelWarmFromPointerLeave = (event) => {
+      const paneId = paneIdFromEvent(event);
+      if (paneId && paneId === hoverWarmPaneId) cancelHoverWarm();
+    };
+    tabbar.addEventListener("pointerenter", warmFromPointerEnter, true);
+    tabbar.addEventListener("pointerleave", cancelWarmFromPointerLeave, true);
+    tabbar.addEventListener("pointerdown", warmFromPointerDown, true);
+    shell.addEventListener("pointerenter", warmFromPointerEnter, true);
+    shell.addEventListener("pointerleave", cancelWarmFromPointerLeave, true);
+    shell.addEventListener("pointerdown", warmFromPointerDown, true);
     window.addEventListener("beforeunload", () => {
       disposed = true;
+      cancelHoverWarm();
       clearWarmTimers();
       window.clearTimeout(refreshTimer);
       terminalViews.clear();

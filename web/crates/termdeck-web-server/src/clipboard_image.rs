@@ -50,7 +50,10 @@ impl fmt::Display for ClipboardImageError {
             Self::TooLarge => f.write_str("image exceeds size limit"),
             Self::InvalidUploadId => f.write_str("invalid upload identifier"),
             Self::OffsetMismatch { expected, actual } => {
-                write!(f, "upload offset mismatch: expected {expected}, got {actual}")
+                write!(
+                    f,
+                    "upload offset mismatch: expected {expected}, got {actual}"
+                )
             }
             Self::UploadNotFound => f.write_str("partial upload not found"),
             Self::TooManyUploads => f.write_str("too many concurrent image uploads"),
@@ -82,7 +85,10 @@ pub(crate) fn detect_image_format(bytes: &[u8]) -> Option<(&'static str, &'stati
 }
 
 pub(crate) fn valid_upload_id(value: &str) -> bool {
-    value.len() == 32 && value.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    value.len() == 32
+        && value
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 struct PartialUpload {
@@ -194,7 +200,8 @@ impl ClipboardImageStore {
             }
             let written = chunk.len() as u64;
             if is_final {
-                let saved = self.finalize_partial(file, &temp_path, ext, media_type, written, now_ms)?;
+                let saved =
+                    self.finalize_partial(file, &temp_path, ext, media_type, written, now_ms)?;
                 return Ok(ChunkOutcome::Complete(saved));
             }
             partials.insert(
@@ -336,9 +343,7 @@ impl ClipboardImageStore {
                 continue;
             }
             let ts = parse_clip_timestamp(&name).unwrap_or(0);
-            if keep != Some(path.as_path())
-                && now_ms.saturating_sub(ts) > CLIPBOARD_IMAGE_TTL_MS
-            {
+            if keep != Some(path.as_path()) && now_ms.saturating_sub(ts) > CLIPBOARD_IMAGE_TTL_MS {
                 let _ = fs::remove_file(&path);
                 continue;
             }
@@ -434,7 +439,8 @@ mod tests {
     }
 
     #[test]
-    fn saves_all_supported_magic_formats_with_private_permissions() {
+    fn saves_all_supported_magic_formats_with_private_permissions()
+    -> Result<(), ClipboardImageError> {
         let dir = TempRoot::new("formats");
         let store = ClipboardImageStore::new(dir.0.clone());
         let samples: &[(&[u8], &str, &str)] = &[
@@ -444,17 +450,18 @@ mod tests {
             (b"GIF89a\x01\x00", "gif", "image/gif"),
         ];
         for (i, (bytes, ext, mime)) in samples.iter().enumerate() {
-            let saved = store.save_single(bytes, now_ms() + i as u64).unwrap();
+            let saved = store.save_single(bytes, now_ms() + i as u64)?;
             assert_eq!(saved.media_type, *mime);
             assert_eq!(saved.path.extension().and_then(|s| s.to_str()), Some(*ext));
-            assert_eq!(fs::read(&saved.path).unwrap(), *bytes);
+            assert_eq!(fs::read(&saved.path)?, *bytes);
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                let mode = fs::metadata(&saved.path).unwrap().permissions().mode() & 0o777;
+                let mode = fs::metadata(&saved.path)?.permissions().mode() & 0o777;
                 assert_eq!(mode, 0o600);
             }
         }
+        Ok(())
     }
 
     #[test]
@@ -478,7 +485,8 @@ mod tests {
     }
 
     #[test]
-    fn chunked_upload_assembles_exact_bytes_and_enforces_scope_and_offsets() {
+    fn chunked_upload_assembles_exact_bytes_and_enforces_scope_and_offsets()
+    -> Result<(), ClipboardImageError> {
         let dir = TempRoot::new("chunked");
         let store = ClipboardImageStore::new(dir.0.clone());
         let upload_id = "0123456789abcdef0123456789abcdef";
@@ -490,9 +498,7 @@ mod tests {
         let ts = now_ms();
 
         assert_eq!(
-            store
-                .append_chunk("sessA:pane1", upload_id, 0, false, c1, ts)
-                .unwrap(),
+            store.append_chunk("sessA:pane1", upload_id, 0, false, c1, ts)?,
             ChunkOutcome::Pending {
                 received: 1_000_000
             }
@@ -511,18 +517,18 @@ mod tests {
             })
         ));
         // Exact offset finalizes cleanly.
-        let outcome = store
-            .append_chunk("sessA:pane1", upload_id, 1_000_000, true, c2, ts + 2)
-            .unwrap();
+        let outcome = store.append_chunk("sessA:pane1", upload_id, 1_000_000, true, c2, ts + 2)?;
         let ChunkOutcome::Complete(saved) = outcome else {
             panic!("expected completed image");
         };
         assert_eq!(saved.bytes, 1_500_000);
-        assert_eq!(fs::read(&saved.path).unwrap(), full);
+        assert_eq!(fs::read(&saved.path)?, full);
+        Ok(())
     }
 
     #[test]
-    fn chunked_upload_rejects_over_total_limit_and_cleans_partial() {
+    fn chunked_upload_rejects_over_total_limit_and_cleans_partial()
+    -> Result<(), ClipboardImageError> {
         let dir = TempRoot::new("limit");
         let store = ClipboardImageStore::new(dir.0.clone());
         let upload_id = "abcdef0123456789abcdef0123456789";
@@ -531,14 +537,10 @@ mod tests {
         let chunk = vec![0x22_u8; MAX_CLIPBOARD_IMAGE_CHUNK_BYTES];
         let ts = now_ms();
 
-        store
-            .append_chunk("s:p", upload_id, 0, false, &first, ts)
-            .unwrap();
+        store.append_chunk("s:p", upload_id, 0, false, &first, ts)?;
         let mut offset = first.len() as u64;
         for i in 1..16 {
-            store
-                .append_chunk("s:p", upload_id, offset, false, &chunk, ts + i)
-                .unwrap();
+            store.append_chunk("s:p", upload_id, offset, false, &chunk, ts + i)?;
             offset += chunk.len() as u64;
         }
         // 17th MiB exceeds 16 MiB bound.
@@ -547,23 +549,24 @@ mod tests {
             Err(ClipboardImageError::TooLarge)
         ));
         assert!(!dir.0.join(format!(".partial-{upload_id}")).exists());
+        Ok(())
     }
 
     #[test]
-    fn prunes_beyond_file_count_bound() {
+    fn prunes_beyond_file_count_bound() -> Result<(), ClipboardImageError> {
         let dir = TempRoot::new("prune");
         let store = ClipboardImageStore::new(dir.0.clone());
         let base = now_ms();
         let mut payload = b"\x89PNG\r\n\x1a\n".to_vec();
         payload.extend_from_slice(&[0u8; 32]);
         for i in 0..70_u64 {
-            store.save_single(&payload, base + i).unwrap();
+            store.save_single(&payload, base + i)?;
         }
-        let count = fs::read_dir(&dir.0)
-            .unwrap()
+        let count = fs::read_dir(&dir.0)?
             .flatten()
             .filter(|e| e.file_name().to_string_lossy().starts_with("clip-"))
             .count();
         assert_eq!(count, MAX_CLIPBOARD_IMAGE_FILES);
+        Ok(())
     }
 }

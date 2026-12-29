@@ -16,7 +16,7 @@ function fixture(options = {}) {
     send(v){this.sent.push(typeof v==='string'?JSON.parse(v):v)}
     close(code,reason){this.closed={code,reason};this.readyState=3}
   }
-  class Element {constructor(){this.dataset={};this.hidden=true;this.textContent=''} addEventListener(){} setAttribute(){} contains(){return false} append(){} before(){} remove(){} replaceChildren(){}}
+  class Element {constructor(){this.dataset={};this.hidden=false;this.textContent='';this.children=[];this.beforeNodes=[]} addEventListener(){} setAttribute(){} contains(){return false} append(...nodes){this.children.push(...nodes)} before(...nodes){this.beforeNodes.push(...nodes)} remove(){} replaceChildren(){this.children=[]}}
   const host=new Element(), status=new Element(), overlay=new Element();
   const api={terminal:{rows:24,blur(){},resize(){},refresh(){}},
     fit:()=>({...geometry}),dimensions:()=>({...geometry}),fitGrid(){},reset(){},
@@ -33,7 +33,7 @@ function fixture(options = {}) {
   const event=value=>ws.emit('message',{data:typeof value==='string'?value:JSON.stringify(value)});
   const ready=()=>event({type:'resynced',geometry:{cols:80,rows:24},control});
   event({type:'ready',geometry:{cols:80,rows:24},control});
-  return {ws,writes,callbacks,overlay,status,mount,advance,ready,event,
+  return {ws,writes,callbacks,overlay,status,host,mount,advance,ready,event,
     type(value){input(new TextEncoder().encode(value))},
     wheel(reports){wheelInput=true;try{scrollOptions.onMouseWheelBatch(()=>{for(const value of reports)input(new TextEncoder().encode(value))})}finally{wheelInput=false}},
     bytes:n=>ws.emit('message',{data:new ArrayBuffer(n)}),resize(cols){geometry={cols,rows:24};layout()}};
@@ -148,4 +148,83 @@ test('background pre-warmed mount connects passively without touching status or 
  mount.deactivate();
  assert.equal(deactivateWebglCalls,1,'deactivation releases active WebGL context');
  mount.dispose();
+});
+
+test('saved output controls bar is never mounted above terminal tabs',async()=>{
+ const pages=[{generation:'g',generations:['g'],next_offset:64,complete:true,truncated_tail:false,
+  events:[{kind:0,cols:80,rows:24,data_hex:'6f6b'}]}];
+ const f=fixture({fetch:async()=>({ok:true,json:async()=>pages.shift()})});
+ assert.equal(f.host.beforeNodes.length,0,'no recording controls element mounted on live tab');
+ f.mount.setPaneState({status:'missing',hasTerminal:false});
+ for(let i=0;i<5;i++)await tick();
+ assert.equal(f.host.beforeNodes.length,0,'no recording controls element mounted in archive mode');
+ f.mount.setPaneState({status:'running',hasTerminal:true,terminalTarget:'%1'});
+ assert.equal(f.host.beforeNodes.length,0,'no recording controls element mounted on return to live');
+ f.mount.dispose();
+});
+
+test('deactivate and activate send pause and resume control events',async()=>{
+ const f=fixture();await tick();
+ f.mount.deactivate();
+ assert.equal(f.ws.sent.filter(x=>x.type==='pause').length,1);
+ f.mount.activate();
+ assert.equal(f.ws.sent.filter(x=>x.type==='resume').length,1);
+ f.mount.dispose();
+});
+
+test('SGR hover motion coalesces within 32ms and never reorders ahead of clicks or keystrokes',async()=>{
+ const f=fixture();await tick();
+ f.type('\x1b[<35;10;5M');
+ f.type('\x1b[<35;11;5M');
+ f.type('\x1b[<35;12;5M');
+ assert.equal(frames(f).length,0,'hover burst coalesces until 32ms window');
+ f.advance(32);
+ assert.deepEqual(frames(f).map(payload),['\x1b[<35;12;5M']);
+ // Duplicate consecutive hover cell is deduplicated (t3code trackLastCell).
+ f.type('\x1b[<35;12;5M');
+ f.advance(32);
+ assert.equal(frames(f).length,1,'duplicate hover cell is suppressed');
+ // Click flushes pending hover BEFORE the click (strict causal ordering).
+ f.type('\x1b[<35;20;6M');
+ f.type('\x1b[<35;21;6M');
+ f.type('\x1b[<0;21;6M');
+ assert.deepEqual(frames(f).map(payload),['\x1b[<35;12;5M','\x1b[<35;21;6M','\x1b[<0;21;6M']);
+ // Stale hover before a keyboard keystroke is dropped so typing is never stalled.
+ f.type('\x1b[<35;22;6M');
+ f.type('x');
+ assert.deepEqual(frames(f).map(payload),['\x1b[<35;12;5M','\x1b[<35;21;6M','\x1b[<0;21;6M','x']);
+ f.mount.dispose();
+});
+
+test('hello advertises flow control and rendered output emits paint-paced flow credit acks',async()=>{
+ const f=fixture();
+ assert.equal(f.ws.sent[0].type,'hello');
+ assert.equal(f.ws.sent[0].flow,true);
+ // Flow credits wait for a paint frame + macrotask turn rather than firing on parse.
+ f.bytes(4096);await tick();
+ assert.equal(f.writes.length,1);
+ f.callbacks.shift()();await tick();
+ assert.equal(f.ws.sent.filter(x=>x.type==='flow').length,0,'flow ack waits for paint frame');
+ // Mouse hover + click must NOT drop pending flow credit.
+ f.type('\x1b[<35;10;5M');
+ f.type('\x1b[<0;10;5M');
+ f.advance(16);
+ let flows=f.ws.sent.filter(x=>x.type==='flow');
+ assert.equal(flows.length,1);
+ assert.equal(flows[0].bytes,4096);
+ // Large writes also wait for paint completion before emitting flow credit.
+ f.bytes(8192);f.advance(16);await tick();
+ f.callbacks.shift()();await tick();
+ assert.equal(f.ws.sent.filter(x=>x.type==='flow').length,1,'large write waits for paint frame');
+ f.advance(16);
+ flows=f.ws.sent.filter(x=>x.type==='flow');
+ assert.equal(flows.length,2);
+ assert.equal(flows[1].bytes,8192);
+ // Reset suppresses stale-generation write flow acks.
+ f.bytes(8192);f.advance(16);await tick();
+ f.event({type:'reset',geometry:{cols:80,rows:24}});
+ f.callbacks.shift()();await tick();
+ f.advance(32);
+ assert.equal(f.ws.sent.filter(x=>x.type==='flow').length,2,'stale generation write must not emit flow ack');
+ f.mount.dispose();
 });

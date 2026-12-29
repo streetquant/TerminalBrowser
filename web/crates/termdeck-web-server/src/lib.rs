@@ -11,27 +11,35 @@
 mod auth_http;
 mod clipboard_image;
 mod machine_http;
+mod output_journal;
 mod staging_http;
 mod tab_actions;
 mod terminal_http;
 mod terminal_stream;
-mod output_journal;
 mod tmux_runtime;
 
-use auth_http::{
-    DEVICES_PATH, HttpAuth, HttpAuthError, LOGIN_PATH, LOGOUT_PATH, MAX_AUTH_REQUEST_BYTES,
-    PAIRING_PATH, SESSION_PATH, SETUP_PATH,
+use asupersync::Cx;
+use asupersync::bytes::Bytes;
+use asupersync::http::compress::{
+    ContentEncoding, make_compressor_with_output_limit, negotiate_encoding,
 };
-use axum::Json;
-use axum::Router;
-use axum::body::{Body, Bytes};
-use axum::extract::ws::WebSocketUpgrade;
-use axum::extract::{DefaultBodyLimit, Extension, Path as AxumPath, RawQuery, Request, State};
-use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
-use axum::middleware::{self, Next};
-use axum::response::{IntoResponse, Response};
-use axum::routing::get;
-use axum::serve::ListenerExt;
+use asupersync::http::h1::listener::{Http1Listener, Http1ListenerConfig};
+use asupersync::http::h1::server::{HostPolicy, Http1Config, Http1Response};
+use asupersync::http::h1::types::{Request as Http1Request, Response as Http1RawResponse};
+use asupersync::io::AsyncReadExt;
+use asupersync::net::TcpListener;
+use asupersync::process::{Command, Stdio};
+use asupersync::runtime::{JoinHandle, RuntimeBuilder, RuntimeHandle, spawn_blocking};
+use asupersync::service::Layer;
+use asupersync::sync::{Notify, OwnedSemaphorePermit, Semaphore};
+use asupersync::time::{MissedTickBehavior, interval, sleep, timeout, wall_now};
+use asupersync::web::extract::{FromRequest, Request};
+use asupersync::web::websocket::WebSocketUpgrade;
+use asupersync::web::{Handler, Response, Router, StatusCode, get, post};
+use auth_http::{
+    DEVICES_PATH, HeaderMap, HttpAuth, HttpAuthError, LOGIN_PATH, LOGOUT_PATH,
+    MAX_AUTH_REQUEST_BYTES, PAIRING_PATH, SESSION_PATH, SETUP_PATH,
+};
 use serde::{Deserialize, Serialize};
 use sha2::Digest as _;
 use std::collections::BTreeMap;
@@ -39,11 +47,14 @@ use std::error::Error;
 use std::ffi::OsString;
 use std::fmt;
 use std::fs::{self, DirBuilder};
+use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Component, Path, PathBuf};
+use std::pin::{Pin, pin};
 use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::task::Poll;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tab_actions::{ExistingTabAction, TabActionError, TabActionService};
 use termdeck_web_auth::{
@@ -63,12 +74,61 @@ use std::os::unix::fs::DirBuilderExt;
 use termdeck_web_state::{
     MAX_DATABASE_ROWS, ReadOnlyStateMirror, StateError, TmuxInventory, TmuxPaneState,
 };
-use tokio::net::TcpListener;
-use tokio::io::AsyncReadExt;
-use tokio::process::Command;
-use tokio::sync::Semaphore;
-use tokio::task::JoinSet;
-use tokio::time::{MissedTickBehavior, timeout};
+
+const MISDIRECTED_REQUEST: StatusCode = StatusCode::from_u16(421);
+const MIN_COMPRESS_JSON_BYTES: usize = 1_024;
+
+pub(crate) trait SemaphoreTryAcquireOwned {
+    fn try_acquire_owned(self: &Arc<Self>) -> Option<OwnedSemaphorePermit>;
+}
+
+impl SemaphoreTryAcquireOwned for Semaphore {
+    fn try_acquire_owned(self: &Arc<Self>) -> Option<OwnedSemaphorePermit> {
+        OwnedSemaphorePermit::try_acquire_arc(self, 1).ok()
+    }
+}
+
+#[derive(Default)]
+struct ShutdownFlag {
+    stopped: AtomicBool,
+    notify: Notify,
+}
+
+impl ShutdownFlag {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::Acquire)
+    }
+
+    fn trigger(&self) {
+        self.stopped.store(true, Ordering::Release);
+        self.notify.notify_waiters();
+    }
+
+    async fn wait(&self) {
+        if self.is_stopped() {
+            return;
+        }
+        let notified = self.notify.notified();
+        if self.is_stopped() {
+            return;
+        }
+        notified.await;
+    }
+}
+
+pub(crate) fn current_cx() -> Cx {
+    if let Some(cx) = Cx::current() {
+        return cx;
+    }
+    if let Some(handle) = asupersync::runtime::Runtime::current_handle() {
+        return handle.request_cx_with_budget(asupersync::types::Budget::INFINITE);
+    }
+    panic!("async operation invoked outside an asupersync runtime")
+}
 
 pub const DEFAULT_LISTEN: &str = "127.0.0.1:7391";
 pub const DEFAULT_REFRESH_MS: u64 = 1_000;
@@ -457,7 +517,6 @@ pub enum ServerError {
     TabAction(TabActionError),
     Json(serde_json::Error),
     Id(termdeck_web_core::IdError),
-    Join(tokio::task::JoinError),
     AuthDirectoryRequired,
     CacheLockPoisoned,
     ConflictingArguments(&'static str, &'static str),
@@ -495,7 +554,6 @@ impl fmt::Display for ServerError {
             Self::TabAction(error) => write!(formatter, "web tab action failed: {error}"),
             Self::Json(error) => write!(formatter, "web JSON rendering failed: {error}"),
             Self::Id(error) => write!(formatter, "web identity failed: {error}"),
-            Self::Join(error) => write!(formatter, "web refresh worker failed: {error}"),
             Self::AuthDirectoryRequired => {
                 formatter.write_str("--auth-dir is required for this authentication action")
             }
@@ -563,7 +621,6 @@ impl Error for ServerError {
             Self::TabAction(error) => Some(error),
             Self::Json(error) => Some(error),
             Self::Id(error) => Some(error),
-            Self::Join(error) => Some(error),
             Self::Terminal(error) => Some(error),
             _ => None,
         }
@@ -618,12 +675,6 @@ impl From<termdeck_web_core::IdError> for ServerError {
     }
 }
 
-impl From<tokio::task::JoinError> for ServerError {
-    fn from(error: tokio::task::JoinError) -> Self {
-        Self::Join(error)
-    }
-}
-
 impl From<TerminalError> for ServerError {
     fn from(error: TerminalError) -> Self {
         Self::Terminal(error)
@@ -634,7 +685,7 @@ impl From<TerminalError> for ServerError {
 struct RefreshActivity {
     last_activity_unix_ms: Arc<AtomicU64>,
     active_streams: Arc<AtomicUsize>,
-    wake: Arc<tokio::sync::Notify>,
+    wake: Arc<Notify>,
 }
 
 impl Default for RefreshActivity {
@@ -642,14 +693,16 @@ impl Default for RefreshActivity {
         Self {
             last_activity_unix_ms: Arc::new(AtomicU64::new(unix_ms())),
             active_streams: Arc::new(AtomicUsize::new(0)),
-            wake: Arc::new(tokio::sync::Notify::new()),
+            wake: Arc::new(Notify::new()),
         }
     }
 }
 
 impl RefreshActivity {
     fn touch(&self, now_unix_ms: u64) {
-        let previous = self.last_activity_unix_ms.swap(now_unix_ms, Ordering::AcqRel);
+        let previous = self
+            .last_activity_unix_ms
+            .swap(now_unix_ms, Ordering::AcqRel);
         if now_unix_ms.saturating_sub(previous) >= REFRESH_ACTIVE_WINDOW_MS {
             self.wake.notify_one();
         }
@@ -695,7 +748,7 @@ struct RefreshEngine {
     tmux_executable: PathBuf,
     tmux_timeout: Duration,
     recovery_context: Option<RecoveryContextRefresh>,
-    refresh_lock: Arc<tokio::sync::Mutex<()>>,
+    refresh_lock: Arc<Semaphore>,
     activity: RefreshActivity,
 }
 
@@ -710,76 +763,132 @@ struct RecoveryContextRefresh {
 }
 
 impl RecoveryContextRefresh {
-    fn configured(config: &ServerConfig, manifest: Option<OsString>, digest: Option<OsString>) -> Option<Self> {
+    fn configured(
+        config: &ServerConfig,
+        manifest: Option<OsString>,
+        digest: Option<OsString>,
+    ) -> Option<Self> {
         let manifest = manifest?;
         let digest = digest?.into_string().ok()?;
         if !Path::new(&manifest).is_absolute()
             || digest.len() != 64
-            || !digest.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            || !digest
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
         {
             return None;
         }
         Some(Self {
-            executable: config.t1000_executable.clone(), database: config.database_path.clone(),
-            cursor: Arc::new(AtomicUsize::new(0)), command_timeout: Duration::from_secs(5),
+            executable: config.t1000_executable.clone(),
+            database: config.database_path.clone(),
+            cursor: Arc::new(AtomicUsize::new(0)),
+            command_timeout: Duration::from_secs(5),
         })
     }
 
     async fn observe(&self) -> Result<(), &'static str> {
+        let cx = current_cx();
         let mut child = Command::new(&self.executable)
-            .arg("observe-recovery-context").arg("--db").arg(&self.database)
-            .arg("--cursor").arg(self.cursor.load(Ordering::Relaxed).to_string())
-            .arg("--limit").arg("1")
-            .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null()).kill_on_drop(true)
-            .spawn().map_err(|_| "observer spawn failed")?;
-        let output = child.stdout.take().ok_or("observer output unavailable")?;
-        let result = timeout(self.command_timeout, async {
+            .arg("observe-recovery-context")
+            .arg("--db")
+            .arg(&self.database)
+            .arg("--cursor")
+            .arg(self.cursor.load(Ordering::Relaxed).to_string())
+            .arg("--limit")
+            .arg("1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|_| "observer spawn failed")?;
+        let mut output = child.stdout().ok_or("observer output unavailable")?;
+        let result = timeout(wall_now(), self.command_timeout, async {
             let mut bytes = Vec::new();
-            output.take(4097).read_to_end(&mut bytes).await.map_err(|_| "observer output failed")?;
-            if bytes.len() > 4096 { return Err("observer output exceeded bound"); }
-            if !child.wait().await.map_err(|_| "observer wait failed")?.success() {
+            let mut chunk = [0_u8; 4097];
+            loop {
+                let n = output
+                    .read(&mut chunk)
+                    .await
+                    .map_err(|_| "observer output failed")?;
+                if n == 0 {
+                    break;
+                }
+                bytes.extend_from_slice(&chunk[..n]);
+                if bytes.len() > 4096 {
+                    return Err("observer output exceeded bound");
+                }
+            }
+            if !child
+                .wait_async(&cx)
+                .await
+                .map_err(|_| "observer wait failed")?
+                .success()
+            {
                 return Err("observer unavailable");
             }
-            let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| "observer output malformed")?;
-            if value.get("schema_version").and_then(|v| v.as_str()) != Some("termdeck.recovery-context-refresh.v1")
+            let value: serde_json::Value =
+                serde_json::from_slice(&bytes).map_err(|_| "observer output malformed")?;
+            if value.get("schema_version").and_then(|v| v.as_str())
+                != Some("termdeck.recovery-context-refresh.v1")
                 || value.get("enabled").and_then(|v| v.as_bool()) != Some(true)
-                || value.get("selected").and_then(|v| v.as_u64()).is_none_or(|v| v > 1)
-                || value.get("updated").and_then(|v| v.as_u64()).is_none_or(|v| v > 1)
+                || value
+                    .get("selected")
+                    .and_then(|v| v.as_u64())
+                    .is_none_or(|v| v > 1)
+                || value
+                    .get("updated")
+                    .and_then(|v| v.as_u64())
+                    .is_none_or(|v| v > 1)
             {
                 return Err("observer output invalid");
             }
-            let cursor = value.get("next_cursor").and_then(|v| v.as_u64())
-                .and_then(|v| usize::try_from(v).ok()).ok_or("observer cursor invalid")?;
+            let cursor = value
+                .get("next_cursor")
+                .and_then(|v| v.as_u64())
+                .and_then(|v| usize::try_from(v).ok())
+                .ok_or("observer cursor invalid")?;
             self.cursor.store(cursor, Ordering::Relaxed);
             Ok(())
-        }).await.map_err(|_| "observer deadline exceeded");
+        })
+        .await
+        .map_err(|_| "observer deadline exceeded");
         match result {
             Ok(Ok(())) => Ok(()),
             failure => {
                 let _signal = child.start_kill();
-                let _reaped = timeout(Duration::from_millis(200), child.wait()).await;
+                let _reaped = timeout(
+                    wall_now(),
+                    Duration::from_millis(200),
+                    child.wait_async(&cx),
+                )
+                .await;
                 failure.and_then(|value| value)
             }
         }
     }
 
-    fn refresh_tick(&self, jobs: &mut JoinSet<()>) {
-        while jobs.try_join_next().is_some() {}
-        if jobs.is_empty() {
+    fn refresh_tick(&self, job: &mut Option<JoinHandle<()>>, runtime: &RuntimeHandle) {
+        if job.as_ref().is_some_and(JoinHandle::is_finished) {
+            *job = None;
+        }
+        if job.is_none() {
             let capture = self.clone();
-            jobs.spawn(async move {
+            *job = Some(runtime.spawn(async move {
                 if capture.observe().await.is_err() {
                     eprintln!("t1000 native recovery context observation unavailable");
                 }
-            });
+            }));
         }
     }
 }
 
 impl RefreshEngine {
     async fn refresh(&self) -> Result<(), ServerError> {
-        let _guard = self.refresh_lock.lock().await;
+        let cx = current_cx();
+        let _guard = OwnedSemaphorePermit::acquire(Arc::clone(&self.refresh_lock), &cx, 1)
+            .await
+            .map_err(|_| ServerError::CacheLockPoisoned)?;
         let now_ms = unix_ms();
         let (inventory, tmux_warning) =
             match load_tmux_inventory(&self.tmux_executable, self.tmux_timeout).await {
@@ -807,7 +916,7 @@ impl RefreshEngine {
         let generated_at = unix_ms();
         let mirror = Arc::clone(&self.mirror);
         let previous = self.cache.current_signature();
-        let publication = tokio::task::spawn_blocking(move || {
+        let publication = spawn_blocking(move || {
             let snapshot = mirror
                 .lock()
                 .map_err(|_| ServerError::MirrorLockPoisoned)?
@@ -819,7 +928,7 @@ impl RefreshEngine {
             }
             RenderedSnapshot::new(snapshot, tmux_warning).map(Some)
         })
-        .await??;
+        .await?;
         if let Some(publication) = publication {
             self.cache.publish(publication)?;
         } else {
@@ -828,16 +937,33 @@ impl RefreshEngine {
         Ok(())
     }
 
-    async fn run_periodic(self, refresh_interval: Duration) {
-        let mut observation_jobs = JoinSet::new();
-        loop {
+    async fn run_periodic(
+        self,
+        refresh_interval: Duration,
+        runtime: RuntimeHandle,
+        shutdown: Arc<ShutdownFlag>,
+    ) {
+        let mut observation_job: Option<JoinHandle<()>> = None;
+        while !shutdown.is_stopped() {
             let delay = self.activity.interval_for(unix_ms(), refresh_interval);
-            tokio::select! {
-                _ = tokio::time::sleep(delay) => {}
-                _ = self.activity.wake.notified() => {}
+            let mut timer = pin!(sleep(wall_now(), delay));
+            let mut wake = pin!(self.activity.wake.notified());
+            let mut stop = pin!(shutdown.wait());
+            let should_stop = std::future::poll_fn(|cx| {
+                if shutdown.is_stopped() || stop.as_mut().poll(cx).is_ready() {
+                    Poll::Ready(true)
+                } else if timer.as_mut().poll(cx).is_ready() || wake.as_mut().poll(cx).is_ready() {
+                    Poll::Ready(false)
+                } else {
+                    Poll::Pending
+                }
+            })
+            .await;
+            if should_stop || shutdown.is_stopped() {
+                break;
             }
             if let Some(capture) = &self.recovery_context {
-                capture.refresh_tick(&mut observation_jobs);
+                capture.refresh_tick(&mut observation_job, &runtime);
             }
             if let Err(error) = self.refresh().await {
                 match self.cache.record_error(error.to_string(), unix_ms()) {
@@ -856,21 +982,34 @@ impl RefreshEngine {
 ///
 /// The request path only reads the fence, so this task is what keeps the
 /// persisted fence moving forward when no request traffic arrives.
-async fn advance_auth_time_fence(auth: Arc<HttpAuth>, interval: Duration) {
-    let mut ticker = tokio::time::interval(interval);
+async fn advance_auth_time_fence(
+    auth: Arc<HttpAuth>,
+    period: Duration,
+    shutdown: Arc<ShutdownFlag>,
+) {
+    let cx = current_cx();
+    let mut ticker = interval(wall_now(), period);
     ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    ticker.tick().await;
-    loop {
-        ticker.tick().await;
+    let _ = ticker.tick_async(&cx).await;
+    while !shutdown.is_stopped() {
+        let mut tick = pin!(ticker.tick_async(&cx));
+        let mut stop = pin!(shutdown.wait());
+        let continue_loop = std::future::poll_fn(|poll_cx| {
+            if shutdown.is_stopped() || stop.as_mut().poll(poll_cx).is_ready() {
+                Poll::Ready(false)
+            } else if let Poll::Ready(outcome) = tick.as_mut().poll(poll_cx) {
+                Poll::Ready(outcome.is_ok())
+            } else {
+                Poll::Pending
+            }
+        })
+        .await;
+        if !continue_loop || shutdown.is_stopped() {
+            break;
+        }
         let auth = Arc::clone(&auth);
-        match tokio::task::spawn_blocking(move || auth.advance_time_fence(unix_ms())).await {
-            Ok(Ok(_)) => {}
-            Ok(Err(error)) => {
-                eprintln!("t1000 authentication time fence advance failed: {error}")
-            }
-            Err(error) => {
-                eprintln!("t1000 authentication time fence advance task failed: {error}")
-            }
+        if let Err(error) = spawn_blocking(move || auth.advance_time_fence(unix_ms())).await {
+            eprintln!("t1000 authentication time fence advance failed: {error}");
         }
     }
 }
@@ -1015,11 +1154,19 @@ impl SnapshotCache {
     }
 }
 
+fn compress_bytes(encoding: ContentEncoding, bytes: &[u8]) -> Option<Bytes> {
+    let mut compressor = make_compressor_with_output_limit(encoding, Some(bytes.len()))?;
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    compressor.compress(bytes, &mut out).ok()?;
+    compressor.finish(&mut out).ok()?;
+    (out.len() < bytes.len()).then(|| Bytes::from(out))
+}
+
 struct RenderedSnapshot {
     snapshot: Arc<HostSnapshot>,
     tmux_warning: Option<String>,
     full_json: Bytes,
-    full_etag: HeaderValue,
+    full_json_gzip: Option<Bytes>,
     full_etag_str: String,
     homepage_html: Bytes,
     windows: BTreeMap<String, RenderedWindow>,
@@ -1028,21 +1175,18 @@ struct RenderedSnapshot {
 struct RenderedWindow {
     html: Bytes,
     json: Bytes,
-    etag: HeaderValue,
+    json_gzip: Option<Bytes>,
     etag_str: String,
 }
 
-fn json_etag(bytes: &[u8]) -> (HeaderValue, String) {
+fn json_etag(bytes: &[u8]) -> String {
     let digest = sha2::Sha256::digest(bytes);
     let mut hex = String::with_capacity(16);
     for byte in &digest[..8] {
         use std::fmt::Write as _;
         let _ = write!(&mut hex, "{byte:02x}");
     }
-    let etag_str = format!("\"{hex}\"");
-    let etag = HeaderValue::from_str(etag_str.as_str())
-        .unwrap_or_else(|_| HeaderValue::from_static("\"0\""));
-    (etag, etag_str)
+    format!("\"{hex}\"")
 }
 
 impl RenderedSnapshot {
@@ -1050,7 +1194,10 @@ impl RenderedSnapshot {
         let snapshot = Arc::new(snapshot);
         let full_json = serde_json::to_vec(&host_dto(snapshot.as_ref()))?;
         ensure_response_bound(full_json.len())?;
-        let (full_etag, full_etag_str) = json_etag(&full_json);
+        let full_etag_str = json_etag(&full_json);
+        let full_json_gzip = (full_json.len() >= MIN_COMPRESS_JSON_BYTES)
+            .then(|| compress_bytes(ContentEncoding::Gzip, &full_json))
+            .flatten();
         let homepage_html = render_homepage(snapshot.as_ref(), tmux_warning.as_deref())?;
         let mut windows = BTreeMap::new();
         for window in snapshot.windows() {
@@ -1062,14 +1209,17 @@ impl RenderedSnapshot {
                 window: window_dto(window),
             })?;
             ensure_response_bound(json.len())?;
-            let (etag, etag_str) = json_etag(&json);
+            let etag_str = json_etag(&json);
+            let json_gzip = (json.len() >= MIN_COMPRESS_JSON_BYTES)
+                .then(|| compress_bytes(ContentEncoding::Gzip, &json))
+                .flatten();
             let html = render_window_page(snapshot.as_ref(), window, tmux_warning.as_deref())?;
             windows.insert(
                 window.route().slug().to_owned(),
                 RenderedWindow {
                     html: Bytes::from(html),
                     json: Bytes::from(json),
-                    etag,
+                    json_gzip,
                     etag_str,
                 },
             );
@@ -1078,7 +1228,7 @@ impl RenderedSnapshot {
             snapshot,
             tmux_warning,
             full_json: Bytes::from(full_json),
-            full_etag,
+            full_json_gzip,
             full_etag_str,
             homepage_html: Bytes::from(homepage_html),
             windows,
@@ -1096,6 +1246,7 @@ struct AppState {
     tab_actions: Option<Arc<TabActionService>>,
     refresh: Option<RefreshEngine>,
     activity: RefreshActivity,
+    runtime: Option<RuntimeHandle>,
 }
 
 #[derive(Serialize)]
@@ -1125,13 +1276,12 @@ pub fn run_from_env() -> Result<(), ServerError> {
             let workers = std::thread::available_parallelism()
                 .map(|count| count.get().clamp(4, 8))
                 .unwrap_or(4);
-            let runtime = tokio::runtime::Builder::new_multi_thread()
+            let runtime = RuntimeBuilder::low_latency()
                 .worker_threads(workers)
-                .max_blocking_threads(128)
-                .thread_stack_size(2 * 1024 * 1024)
-                .enable_all()
-                .build()?;
-            runtime.block_on(serve(config))
+                .build()
+                .map_err(|error| ServerError::Io(std::io::Error::other(error.to_string())))?;
+            let handle = runtime.handle();
+            runtime.block_on(serve_with_handle(config, handle))
         }
     }
 }
@@ -1235,8 +1385,8 @@ fn set_owner_password_from_reader(
 ) -> Result<(), ServerError> {
     use std::io::Read as _;
     let mut raw = Zeroizing::new(Vec::new());
-    let limit = u64::try_from(MAX_OWNER_PASSWORD_BYTES + 3)
-        .map_err(|_| ServerError::NumericOverflow)?;
+    let limit =
+        u64::try_from(MAX_OWNER_PASSWORD_BYTES + 3).map_err(|_| ServerError::NumericOverflow)?;
     reader.take(limit).read_to_end(&mut raw)?;
     if raw.len() > MAX_OWNER_PASSWORD_BYTES + 2 {
         return Err(ServerError::Password(PasswordError::InvalidPassword));
@@ -1266,6 +1416,17 @@ fn set_owner_password_from_reader(
 }
 
 pub async fn serve(config: ServerConfig) -> Result<(), ServerError> {
+    let runtime = RuntimeBuilder::low_latency()
+        .worker_threads(4)
+        .build()
+        .map_err(|error| ServerError::Io(std::io::Error::other(error.to_string())))?;
+    serve_with_handle(config, runtime.handle()).await
+}
+
+async fn serve_with_handle(
+    config: ServerConfig,
+    runtime_handle: RuntimeHandle,
+) -> Result<(), ServerError> {
     tmux_runtime::initialize()?;
     if !config.listen.ip().is_loopback() {
         return Err(ServerError::NonLoopbackRequiresAuthentication(
@@ -1332,9 +1493,11 @@ pub async fn serve(config: ServerConfig) -> Result<(), ServerError> {
         tmux_executable: config.tmux_executable.clone(),
         tmux_timeout: config.tmux_timeout,
         recovery_context: RecoveryContextRefresh::configured(
-            &config, std::env::var_os("TERMDECK_NATIVE_CONTEXT_CONFIG"),
-            std::env::var_os("TERMDECK_NATIVE_CONTEXT_CONFIG_SHA256")),
-        refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
+            &config,
+            std::env::var_os("TERMDECK_NATIVE_CONTEXT_CONFIG"),
+            std::env::var_os("TERMDECK_NATIVE_CONTEXT_CONFIG_SHA256"),
+        ),
+        refresh_lock: Arc::new(Semaphore::new(1)),
         activity: activity.clone(),
     };
     engine.refresh().await?;
@@ -1349,31 +1512,138 @@ pub async fn serve(config: ServerConfig) -> Result<(), ServerError> {
         tab_actions,
         refresh: Some(engine.clone()),
         activity,
+        runtime: Some(runtime_handle.clone()),
     };
     let application = build_router(state);
-    let listener = TcpListener::bind(config.listen).await?;
-    println!(
-        "t1000 read-only web mirror listening on http://{}",
-        listener.local_addr()?
-    );
-    let refresher = tokio::spawn(engine.run_periodic(config.refresh_interval));
-    let fence_advancer = fence_auth
-        .map(|auth| tokio::spawn(advance_auth_time_fence(auth, AUTH_FENCE_ADVANCE_INTERVAL)));
-    // WebSocket echo and input acknowledgements are small adjacent writes.
-    // Nagle otherwise holds the second frame behind a delayed TCP ACK.
-    let listener = listener.tap_io(|stream| {
-        if let Err(error) = stream.set_nodelay(true) {
+    let std_listener = std::net::TcpListener::bind(config.listen)?;
+    std_listener.set_nonblocking(true)?;
+    #[cfg(target_os = "linux")]
+    {
+        // Linux inherits TCP_NODELAY from the listening socket onto every
+        // accepted socket so WebSocket echo/ack frames never wait on Nagle.
+        if let Err(error) = rustix::net::sockopt::set_tcp_nodelay(&std_listener, true) {
             eprintln!("could not enable TCP_NODELAY: {error}");
         }
-    });
-    let result = axum::serve(listener, application)
-        .with_graceful_shutdown(shutdown_signal())
-        .await;
-    refresher.abort();
-    if let Some(advancer) = fence_advancer {
-        advancer.abort();
     }
-    result.map_err(ServerError::Io)
+    let local_addr = std_listener.local_addr()?;
+    let listener = TcpListener::from_std(std_listener)?;
+    println!("t1000 read-only web mirror listening on http://{local_addr}");
+    let bg_shutdown = Arc::new(ShutdownFlag::new());
+    let refresher_runtime = runtime_handle.clone();
+    let refresher = runtime_handle.spawn(engine.run_periodic(
+        config.refresh_interval,
+        refresher_runtime,
+        Arc::clone(&bg_shutdown),
+    ));
+    let fence_advancer = fence_auth.map(|auth| {
+        runtime_handle.spawn(advance_auth_time_fence(
+            auth,
+            AUTH_FENCE_ADVANCE_INTERVAL,
+            Arc::clone(&bg_shutdown),
+        ))
+    });
+    let inner_handler = application.into_http1_handler();
+    let wire_handler = move |request: Http1Request| {
+        let inner = inner_handler.clone();
+        async move {
+            if let Some(rejection) = reject_duplicate_wire_headers(&request.headers) {
+                return Http1Response::new(rejection);
+            }
+            inner(request).await
+        }
+    };
+    let listener_config = Http1ListenerConfig::default()
+        .http_config(
+            Http1Config::default()
+                .host_policy(HostPolicy::AllowAll)
+                .max_body_size(2 * 1024 * 1024)
+                .max_requests(None),
+        )
+        .max_connections(Some(config.max_connections))
+        .drain_timeout(Duration::from_secs(5))
+        .hard_drain_timeout(Duration::from_secs(10));
+    let http_listener =
+        Http1Listener::from_listener_upgradeable(listener, wire_handler, listener_config);
+    let shutdown_signal_handle = http_listener.shutdown_signal();
+    let signal_stop = Arc::clone(&bg_shutdown);
+    let _shutdown_task = runtime_handle.spawn(async move {
+        let mut sig = pin!(wait_for_shutdown_signal());
+        let mut stop = pin!(signal_stop.wait());
+        let triggered = std::future::poll_fn(|cx| {
+            if signal_stop.is_stopped() || stop.as_mut().poll(cx).is_ready() {
+                Poll::Ready(false)
+            } else if sig.as_mut().poll(cx).is_ready() {
+                Poll::Ready(true)
+            } else {
+                Poll::Pending
+            }
+        })
+        .await;
+        if triggered {
+            let _ = shutdown_signal_handle.begin_drain(Duration::from_secs(5));
+        }
+    });
+    let result = http_listener.run(&runtime_handle).await;
+    bg_shutdown.trigger();
+    let _ = timeout(wall_now(), Duration::from_secs(2), refresher).await;
+    if let Some(advancer) = fence_advancer {
+        let _ = timeout(wall_now(), Duration::from_secs(2), advancer).await;
+    }
+    result.map(|_| ()).map_err(ServerError::Io)
+}
+
+fn reject_duplicate_wire_headers(headers: &[(String, String)]) -> Option<Http1RawResponse> {
+    let count_of = |target: &str| {
+        headers
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case(target))
+            .count()
+    };
+    let (status, reason, body) = if count_of(FORWARDED_PREFIX_HEADER) > 1 {
+        (
+            400,
+            "Bad Request",
+            b"{\"error\":\"invalid-request\"}\n".as_slice(),
+        )
+    } else if count_of("host") > 1 || count_of("origin") > 1 {
+        (
+            421,
+            "Misdirected Request",
+            b"request authority is not allowed\n".as_slice(),
+        )
+    } else if count_of(auth_http::CSRF_HEADER_NAME) > 1
+        || count_of(machine_http::MACHINE_HEADER) > 1
+        || count_of(FORWARDED_PROTO_HEADER) > 1
+        || count_of(FORWARDED_HOST_HEADER) > 1
+    {
+        (
+            403,
+            "Forbidden",
+            b"{\"error\":\"request-forbidden\"}\n".as_slice(),
+        )
+    } else {
+        return None;
+    };
+    let content_type = if status == 421 {
+        "text/plain; charset=utf-8"
+    } else {
+        "application/json; charset=utf-8"
+    };
+    Some(
+        Http1RawResponse::new(status, reason, body.to_vec())
+            .with_header("content-type", content_type)
+            .with_header("content-security-policy", CONTENT_SECURITY_POLICY)
+            .with_header("x-content-type-options", "nosniff")
+            .with_header("x-frame-options", "DENY")
+            .with_header("cross-origin-opener-policy", "same-origin")
+            .with_header("cross-origin-resource-policy", "same-origin")
+            .with_header("referrer-policy", "same-origin")
+            .with_header(
+                "permissions-policy",
+                "camera=(), microphone=(), geolocation=(), payment=()",
+            )
+            .with_header("cache-control", "no-store, max-age=0"),
+    )
 }
 
 fn ensure_auth_directory(directory: &Path) -> Result<(), ServerError> {
@@ -1414,286 +1684,433 @@ fn ensure_auth_directory(directory: &Path) -> Result<(), ServerError> {
     Ok(())
 }
 
+struct RouteFn<F> {
+    state: AppState,
+    func: F,
+}
+
+impl<F, Fut> Handler for RouteFn<F>
+where
+    F: Fn(Cx, AppState, Request) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Response> + Send + 'static,
+{
+    fn call(&self, cx: &Cx, req: Request) -> Pin<Box<dyn Future<Output = Response> + Send + '_>> {
+        let fut = (self.func)(cx.clone(), self.state.clone(), req);
+        Box::pin(fut)
+    }
+}
+
+fn route_fn<F, Fut>(state: &AppState, func: F) -> RouteFn<F>
+where
+    F: Fn(Cx, AppState, Request) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Response> + Send + 'static,
+{
+    RouteFn {
+        state: state.clone(),
+        func,
+    }
+}
+
+#[derive(Clone)]
+struct TermdeckMiddlewareLayer {
+    state: AppState,
+}
+
+struct TermdeckMiddlewareHandler {
+    state: AppState,
+    inner: Box<dyn Handler>,
+}
+
+impl Layer<Box<dyn Handler>> for TermdeckMiddlewareLayer {
+    type Service = TermdeckMiddlewareHandler;
+
+    fn layer(&self, inner: Box<dyn Handler>) -> Self::Service {
+        TermdeckMiddlewareHandler {
+            state: self.state.clone(),
+            inner,
+        }
+    }
+}
+
+impl Handler for TermdeckMiddlewareHandler {
+    fn call(&self, cx: &Cx, req: Request) -> Pin<Box<dyn Future<Output = Response> + Send + '_>> {
+        let cx = cx.clone();
+        Box::pin(run_middleware_stack(
+            cx,
+            &self.state,
+            self.inner.as_ref(),
+            req,
+        ))
+    }
+}
+
+fn parse_json_body<T: for<'de> Deserialize<'de>>(request: &Request) -> Result<T, Response> {
+    if request.body.len() > MAX_HTTP_REQUEST_BYTES {
+        return Err(json_error_response(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "request-too-large",
+        ));
+    }
+    serde_json::from_slice(&request.body)
+        .map_err(|_| json_error_response(StatusCode::BAD_REQUEST, "invalid-request"))
+}
+
+fn path_param<'a>(request: &'a Request, name: &str) -> Result<&'a str, Response> {
+    request
+        .path_params
+        .get(name)
+        .map(String::as_str)
+        .ok_or_else(|| not_found_response(true))
+}
+
+fn request_base_path(request: &Request) -> RequestBasePath {
+    request
+        .extensions
+        .get_typed_cloned::<RequestBasePath>()
+        .unwrap_or_default()
+}
+
+fn request_session(request: &Request) -> Option<SessionContext> {
+    request.extensions.get_typed_cloned::<SessionContext>()
+}
+
 fn build_router(state: AppState) -> Router {
+    let s = &state;
     Router::new()
-        .route("/", get(homepage))
-        .route(FRONTEND_CSS_PATH, get(frontend_css))
-        .route(FRONTEND_JS_PATH, get(frontend_js))
-        .route(CLIENT_FILES_PATH, get(client_files_js))
-        .route(ACCOUNTS_PATH, get(accounts_js))
-        .route(WORKSPACE_UI_PATH, get(workspace_ui_js))
-        .route(WINDOW_HOME_PATH, get(window_home_js))
-        .route(CODEX_PALETTE_PATH, get(codex_palette_js))
-        .route(TERMINAL_COPY_PATH, get(terminal_copy_js))
-        .route(TERMINAL_SCROLL_PATH, get(terminal_scroll_js))
-        .route(TERMINAL_SESSION_PATH, get(terminal_session_js))
-        .route(TERMINAL_CSS_PATH, get(terminal_css))
-        .route(TERMINAL_JS_PATH, get(terminal_js))
-        .route("/_termdeck/healthz", get(healthz))
-        .route("/_termdeck/readyz", get(readyz))
-        .route(SETUP_PATH, get(setup_page).post(setup_submit))
-        .route(LOGIN_PATH, get(login_page).post(login_submit))
-        .route(PAIRING_PATH, get(pairing_page).post(pairing_submit))
-        .route(SESSION_PATH, get(session_info))
-        .route(LOGOUT_PATH, axum::routing::post(logout))
-        .route(DEVICES_PATH, get(devices))
+        .without_default_trace()
+        .route("/", get(route_fn(s, |_, st, req| homepage(st, req))))
+        .route(
+            FRONTEND_CSS_PATH,
+            get(route_fn(s, |_, _, req| frontend_css(req))),
+        )
+        .route(
+            FRONTEND_JS_PATH,
+            get(route_fn(s, |_, _, req| frontend_js(req))),
+        )
+        .route(
+            CLIENT_FILES_PATH,
+            get(route_fn(s, |_, _, req| client_files_js(req))),
+        )
+        .route(
+            ACCOUNTS_PATH,
+            get(route_fn(s, |_, _, req| accounts_js(req))),
+        )
+        .route(
+            WORKSPACE_UI_PATH,
+            get(route_fn(s, |_, _, req| workspace_ui_js(req))),
+        )
+        .route(
+            WINDOW_HOME_PATH,
+            get(route_fn(s, |_, _, req| window_home_js(req))),
+        )
+        .route(
+            CODEX_PALETTE_PATH,
+            get(route_fn(s, |_, _, req| codex_palette_js(req))),
+        )
+        .route(
+            TERMINAL_COPY_PATH,
+            get(route_fn(s, |_, _, req| terminal_copy_js(req))),
+        )
+        .route(
+            TERMINAL_SCROLL_PATH,
+            get(route_fn(s, |_, _, req| terminal_scroll_js(req))),
+        )
+        .route(
+            TERMINAL_SESSION_PATH,
+            get(route_fn(s, |_, _, req| terminal_session_js(req))),
+        )
+        .route(
+            TERMINAL_CSS_PATH,
+            get(route_fn(s, |_, _, req| terminal_css(req))),
+        )
+        .route(
+            TERMINAL_JS_PATH,
+            get(route_fn(s, |_, _, req| terminal_js(req))),
+        )
+        .route("/_termdeck/healthz", get(route_fn(s, |_, _, _| healthz())))
+        .route("/_termdeck/readyz", get(route_fn(s, |_, st, _| readyz(st))))
+        .route(
+            SETUP_PATH,
+            get(route_fn(s, |_, st, req| setup_page(st, req)))
+                .post(route_fn(s, |_, st, req| setup_submit(st, req))),
+        )
+        .route(
+            LOGIN_PATH,
+            get(route_fn(s, |_, st, req| login_page(st, req)))
+                .post(route_fn(s, |_, st, req| login_submit(st, req))),
+        )
+        .route(
+            PAIRING_PATH,
+            get(route_fn(s, |_, st, req| pairing_page(st, req)))
+                .post(route_fn(s, |_, st, req| pairing_submit(st, req))),
+        )
+        .route(
+            SESSION_PATH,
+            get(route_fn(s, |_, st, req| session_info(st, req))),
+        )
+        .route(LOGOUT_PATH, post(route_fn(s, |_, st, req| logout(st, req))))
+        .route(
+            DEVICES_PATH,
+            get(route_fn(s, |_, st, req| devices(st, req))),
+        )
         .route(
             "/_termdeck/api/v1/machines",
-            get(machine_http::list).post(machine_http::mutate),
+            get(route_fn(s, |_, st, req| async move {
+                machine_http::list(st, request_session(&req)).await
+            }))
+            .post(route_fn(s, |_, st, req| async move {
+                let session = request_session(&req);
+                machine_http::mutate(st, session, req).await
+            })),
         )
         .route(
             "/_termdeck/api/v1/machines/current",
-            get(machine_http::current),
+            get(route_fn(s, |_, st, req| async move {
+                let headers = HeaderMap::from_web_request(&req);
+                machine_http::current(st, request_session(&req), headers).await
+            })),
         )
         .route(
             "/_termdeck/api/v1/client-files",
-            axum::routing::post(staging_http::operate),
+            post(route_fn(s, |_, st, req| async move {
+                let session = request_session(&req);
+                staging_http::operate(st, session, req).await
+            })),
         )
         .route(
-            "/_termdeck/api/v1/devices/{device_id}/revoke",
-            axum::routing::post(revoke_device),
+            "/_termdeck/api/v1/devices/:device_id/revoke",
+            post(route_fn(s, |_, st, req| revoke_device(st, req))),
         )
-        .route("/_termdeck/api/v1/snapshot", get(api_snapshot))
+        .route(
+            "/_termdeck/api/v1/snapshot",
+            get(route_fn(s, |_, st, req| api_snapshot(st, req))),
+        )
         .route(
             "/_termdeck/api/v1/management",
-            axum::routing::post(management),
-        )
-        .route("/_termdeck/api/v1/windows/{slug}", get(api_window))
-        .route(
-            "/_termdeck/api/v1/windows/{slug}/hidden-tabs",
-            get(tab_hidden),
+            post(route_fn(s, |_, st, req| management(st, req))),
         )
         .route(
-            "/_termdeck/api/v1/windows/{slug}/hidden-tabs/{session_id}/restore",
-            axum::routing::post(tab_restore),
+            "/_termdeck/api/v1/windows/:slug",
+            get(route_fn(s, |_, st, req| api_window(st, req))),
         )
         .route(
-            "/_termdeck/api/v1/windows/{slug}/tabs",
-            axum::routing::post(tab_create),
+            "/_termdeck/api/v1/windows/:slug/hidden-tabs",
+            get(route_fn(s, |_, st, req| tab_hidden(st, req))),
         )
         .route(
-            "/_termdeck/api/v1/windows/{slug}/panes/{pane_id}/tab",
-            axum::routing::post(tab_mutate),
-        )
-        .route("/_termdeck/api/v1/windows/{slug}/panes/{pane_id}/recording", get(terminal_recording))
-        .route(
-            "/_termdeck/api/v1/windows/{slug}/panes/{pane_id}/capture",
-            get(terminal_capture),
+            "/_termdeck/api/v1/windows/:slug/hidden-tabs/:session_id/restore",
+            post(route_fn(s, |_, st, req| tab_restore(st, req))),
         )
         .route(
-            "/_termdeck/api/v1/windows/{slug}/panes/{pane_id}/control",
-            get(terminal_control_status).post(terminal_control_acquire),
+            "/_termdeck/api/v1/windows/:slug/tabs",
+            post(route_fn(s, |_, st, req| tab_create(st, req))),
         )
         .route(
-            "/_termdeck/api/v1/windows/{slug}/panes/{pane_id}/control/heartbeat",
-            axum::routing::post(terminal_control_heartbeat),
+            "/_termdeck/api/v1/windows/:slug/panes/:pane_id/tab",
+            post(route_fn(s, |_, st, req| tab_mutate(st, req))),
         )
         .route(
-            "/_termdeck/api/v1/windows/{slug}/panes/{pane_id}/control/release",
-            axum::routing::post(terminal_control_release),
+            "/_termdeck/api/v1/windows/:slug/panes/:pane_id/recording",
+            get(route_fn(s, |_, st, req| terminal_recording(st, req))),
         )
         .route(
-            "/_termdeck/api/v1/windows/{slug}/panes/{pane_id}/input/text",
-            axum::routing::post(terminal_input_text),
+            "/_termdeck/api/v1/windows/:slug/panes/:pane_id/capture",
+            get(route_fn(s, |_, st, req| terminal_capture(st, req))),
         )
         .route(
-            "/_termdeck/api/v1/windows/{slug}/panes/{pane_id}/input/key",
-            axum::routing::post(terminal_input_key),
+            "/_termdeck/api/v1/windows/:slug/panes/:pane_id/control",
+            get(route_fn(s, |_, st, req| terminal_control_status(st, req)))
+                .post(route_fn(s, |_, st, req| terminal_control_acquire(st, req))),
         )
         .route(
-            "/_termdeck/api/v1/windows/{slug}/panes/{pane_id}/clipboard-image",
-            axum::routing::post(terminal_clipboard_image),
+            "/_termdeck/api/v1/windows/:slug/panes/:pane_id/control/heartbeat",
+            post(route_fn(s, |_, st, req| {
+                terminal_control_heartbeat(st, req)
+            })),
         )
         .route(
-            "/_termdeck/ws/v1/windows/{slug}/panes/{pane_id}",
-            get(terminal_websocket),
+            "/_termdeck/api/v1/windows/:slug/panes/:pane_id/control/release",
+            post(route_fn(s, |_, st, req| terminal_control_release(st, req))),
         )
-        .route("/{slug}/t/{pane_id}", get(terminal_page))
-        .route("/{slug}", get(window_page))
-        .fallback(not_found)
-        .layer(DefaultBodyLimit::max(MAX_HTTP_REQUEST_BYTES))
-        .layer(middleware::from_fn_with_state(state.clone(), auth_gate))
-        .layer(middleware::from_fn_with_state(state.clone(), request_gate))
-        .layer(middleware::from_fn(security_headers))
-        .layer(middleware::from_fn(forwarded_prefix_gate))
-        .with_state(state)
+        .route(
+            "/_termdeck/api/v1/windows/:slug/panes/:pane_id/input/text",
+            post(route_fn(s, |_, st, req| terminal_input_text(st, req))),
+        )
+        .route(
+            "/_termdeck/api/v1/windows/:slug/panes/:pane_id/input/key",
+            post(route_fn(s, |_, st, req| terminal_input_key(st, req))),
+        )
+        .route(
+            "/_termdeck/api/v1/windows/:slug/panes/:pane_id/clipboard-image",
+            post(route_fn(s, |_, st, req| terminal_clipboard_image(st, req))),
+        )
+        .route(
+            "/_termdeck/ws/v1/windows/:slug/panes/:pane_id",
+            get(route_fn(s, |_, st, req| terminal_websocket(st, req))),
+        )
+        .route(
+            "/:slug/t/:pane_id",
+            get(route_fn(s, |_, st, req| terminal_page(st, req))),
+        )
+        .route(
+            "/:slug",
+            get(route_fn(s, |_, st, req| window_page(st, req))),
+        )
+        .fallback(route_fn(s, |_, _, req| not_found(req)))
+        .layer_including_not_found(TermdeckMiddlewareLayer { state })
 }
 
-async fn forwarded_prefix_gate(mut request: Request, next: Next) -> Response {
-    let forwarded_prefix_present = request.headers().contains_key(FORWARDED_PREFIX_HEADER);
-    let base_path = match single_header(request.headers(), FORWARDED_PREFIX_HEADER) {
+async fn run_middleware_stack(
+    cx: Cx,
+    state: &AppState,
+    inner: &dyn Handler,
+    mut request: Request,
+) -> Response {
+    let headers = HeaderMap::from_web_request(&request);
+    let forwarded_prefix_present = headers.contains_key(FORWARDED_PREFIX_HEADER);
+    let base_path = match single_header(&headers, FORWARDED_PREFIX_HEADER) {
         None if forwarded_prefix_present => {
-            return bad_request_response("forwarded prefix must appear exactly once");
+            return apply_security_headers(bad_request_response(
+                "forwarded prefix must appear exactly once",
+            ));
         }
         None => RequestBasePath::default(),
-        Some(value) => {
-            let prefix = match value.to_str() {
-                Ok(value) => value,
-                Err(_) => return bad_request_response("invalid forwarded prefix"),
-            };
-            let proto = single_header(request.headers(), FORWARDED_PROTO_HEADER)
-                .and_then(|value| value.to_str().ok());
-            let host = single_header(request.headers(), FORWARDED_HOST_HEADER)
-                .and_then(|value| value.to_str().ok());
+        Some(prefix) => {
+            let proto = single_header(&headers, FORWARDED_PROTO_HEADER);
+            let host = single_header(&headers, FORWARDED_HOST_HEADER);
             if prefix != EXTERNAL_BASE_PATH
                 || proto != Some("https")
                 || !matches!(host, Some("maxchat.semiotech.org") | Some("semiotech.org"))
             {
-                return forbidden_response("forwarded prefix is not trusted");
+                return apply_security_headers(forbidden_response(
+                    "forwarded prefix is not trusted",
+                ));
             }
             RequestBasePath(EXTERNAL_BASE_PATH)
         }
     };
-    request.extensions_mut().insert(base_path);
-    let mut response = next.run(request).await;
+    request.extensions.insert_typed(base_path);
+
+    let mut response = run_request_and_auth_gates(&cx, state, inner, &headers, request).await;
+    response = apply_security_headers(response);
+
     if !base_path.as_str().is_empty() {
-        if let Some(location) = response.headers().get(header::LOCATION).cloned()
-            && let Ok(location) = location.to_str()
+        if let Some(location) = response.header_value("location").map(ToOwned::to_owned)
             && location.starts_with('/')
             && !location.starts_with("//")
             && !location.starts_with(EXTERNAL_BASE_PATH)
-            && let Ok(prefixed) = HeaderValue::from_str(base_path.prefixed(location).as_str())
         {
-            response.headers_mut().insert(header::LOCATION, prefixed);
+            response.set_header("location", base_path.prefixed(location.as_str()));
         }
         scope_response_cookie_paths(&mut response);
-        response.headers_mut().insert(
-            HeaderName::from_static("x-termdeck-base-path"),
-            HeaderValue::from_static(EXTERNAL_BASE_PATH),
-        );
+        response.set_header("x-termdeck-base-path", EXTERNAL_BASE_PATH);
     }
     response
 }
 
 fn scope_response_cookie_paths(response: &mut Response) {
-    let cookies: Vec<HeaderValue> = response
-        .headers()
-        .get_all(header::SET_COOKIE)
-        .iter()
-        .cloned()
-        .collect();
-    if cookies.is_empty() {
+    if response.set_cookies.is_empty() {
         return;
     }
-    response.headers_mut().remove(header::SET_COOKIE);
-    for cookie in cookies {
-        let scoped = cookie
-            .to_str()
-            .ok()
-            .and_then(|value| {
-                HeaderValue::from_str(
-                    value
-                        .replacen(ROOT_COOKIE_PATH, EXTERNAL_COOKIE_PATH, 1)
-                        .as_str(),
-                )
-                .ok()
-            })
-            .unwrap_or(cookie);
-        response.headers_mut().append(header::SET_COOKIE, scoped);
+    for cookie in &mut response.set_cookies {
+        *cookie = cookie.replacen(ROOT_COOKIE_PATH, EXTERNAL_COOKIE_PATH, 1);
     }
 }
 
-async fn request_gate(State(state): State<AppState>, request: Request, next: Next) -> Response {
-    if !host_is_allowed(request.headers()) || !origin_matches_host_when_present(request.headers()) {
+async fn run_request_and_auth_gates(
+    cx: &Cx,
+    state: &AppState,
+    inner: &dyn Handler,
+    headers: &HeaderMap,
+    mut request: Request,
+) -> Response {
+    if !host_is_allowed(headers) || !origin_matches_host_when_present(headers) {
         return text_response(
-            StatusCode::MISDIRECTED_REQUEST,
+            MISDIRECTED_REQUEST,
             "text/plain; charset=utf-8",
             Bytes::from_static(b"request authority is not allowed\n"),
         );
     }
-    let path = request.uri().path();
-    if !matches!(path, "/_termdeck/healthz" | "/_termdeck/readyz")
+    let path = request.path.clone();
+    if !matches!(path.as_str(), "/_termdeck/healthz" | "/_termdeck/readyz")
         && !path.starts_with("/_termdeck/assets/")
     {
         state.activity.touch(unix_ms());
     }
-    let permit = match Arc::clone(&state.request_slots).try_acquire_owned() {
-        Ok(value) => value,
-        Err(_) => {
-            let mut response = text_response(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "text/plain; charset=utf-8",
-                Bytes::from_static(b"request capacity reached\n"),
-            );
-            response
-                .headers_mut()
-                .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
-            return response;
-        }
+    let Some(permit) = state.request_slots.try_acquire_owned() else {
+        let mut response = text_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "text/plain; charset=utf-8",
+            Bytes::from_static(b"request capacity reached\n"),
+        );
+        response.set_header("retry-after", "1");
+        return response;
     };
-    let response = next.run(request).await;
-    drop(permit);
-    response
-}
-
-async fn auth_gate(State(state): State<AppState>, mut request: Request, next: Next) -> Response {
-    let Some(auth) = state.auth.as_ref() else {
-        return next.run(request).await;
-    };
-    let path = request.uri().path().to_owned();
-    let method = request.method().clone();
-    if public_auth_route(path.as_str()) {
-        if method != Method::GET
-            && method != Method::HEAD
-            && !unsafe_request_metadata_allowed(request.headers(), auth.secure_cookies())
-        {
-            return forbidden_response("request metadata is not allowed");
-        }
-        return next.run(request).await;
-    }
-    // The authentication store performs blocking SQLite work, so it runs on a
-    // blocking thread instead of a Tokio worker.
-    let headers = request.headers();
-    let context = if let Some(result) = auth.try_authenticate_fast(headers, unix_ms()) {
-        match result {
-            Ok(context) => context,
-            Err(error) => return authentication_error_response(error, path.as_str()),
-        }
-    } else {
-        let headers = Arc::new(headers.clone());
-        let authenticate = Arc::clone(auth);
-        let authenticate_headers = Arc::clone(&headers);
-        match tokio::task::spawn_blocking(move || {
-            authenticate.authenticate(&authenticate_headers, unix_ms())
-        })
-        .await
-        {
-            Ok(Ok(context)) => context,
-            Ok(Err(error)) => return authentication_error_response(error, path.as_str()),
-            Err(error) => {
-                eprintln!("t1000 authentication task failed: {error}");
-                return internal_error_response();
-            }
-        }
-    };
-    if method != Method::GET && method != Method::HEAD {
-        if !unsafe_request_metadata_allowed(request.headers(), auth.secure_cookies()) {
-            return forbidden_response("request metadata is not allowed");
-        }
-        if let Some(result) = auth.try_verify_csrf_fast(request.headers(), &context, unix_ms()) {
-            if let Err(error) = result {
-                return authentication_error_response(error, path.as_str());
+    let response = if let Some(auth) = state.auth.as_ref() {
+        let method_is_safe = request.method.eq_ignore_ascii_case("GET")
+            || request.method.eq_ignore_ascii_case("HEAD");
+        if public_auth_route(path.as_str()) {
+            if !method_is_safe && !unsafe_request_metadata_allowed(headers, auth.secure_cookies()) {
+                forbidden_response("request metadata is not allowed")
+            } else {
+                inner.call(cx, request).await
             }
         } else {
-            let verify = Arc::clone(auth);
-            let verify_headers = Arc::new(request.headers().clone());
-            let verify_context = context.clone();
-            match tokio::task::spawn_blocking(move || {
-                verify.verify_csrf(&verify_headers, &verify_context, unix_ms())
-            })
-            .await
-            {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => return authentication_error_response(error, path.as_str()),
-                Err(error) => {
-                    eprintln!("t1000 csrf verification task failed: {error}");
-                    return internal_error_response();
+            let context = if let Some(result) = auth.try_authenticate_fast(headers, unix_ms()) {
+                match result {
+                    Ok(context) => context,
+                    Err(error) => {
+                        drop(permit);
+                        return authentication_error_response(error, path.as_str());
+                    }
+                }
+            } else {
+                let authenticate = Arc::clone(auth);
+                let authenticate_headers = headers.clone();
+                match spawn_blocking(move || {
+                    authenticate.authenticate(&authenticate_headers, unix_ms())
+                })
+                .await
+                {
+                    Ok(context) => context,
+                    Err(error) => {
+                        drop(permit);
+                        return authentication_error_response(error, path.as_str());
+                    }
+                }
+            };
+            if !method_is_safe {
+                if !unsafe_request_metadata_allowed(headers, auth.secure_cookies()) {
+                    drop(permit);
+                    return forbidden_response("request metadata is not allowed");
+                }
+                if let Some(result) = auth.try_verify_csrf_fast(headers, &context, unix_ms()) {
+                    if let Err(error) = result {
+                        drop(permit);
+                        return authentication_error_response(error, path.as_str());
+                    }
+                } else {
+                    let verify = Arc::clone(auth);
+                    let verify_headers = headers.clone();
+                    let verify_context = context.clone();
+                    if let Err(error) = spawn_blocking(move || {
+                        verify.verify_csrf(&verify_headers, &verify_context, unix_ms())
+                    })
+                    .await
+                    {
+                        drop(permit);
+                        return authentication_error_response(error, path.as_str());
+                    }
                 }
             }
+            request.extensions.insert_typed(context);
+            inner.call(cx, request).await
         }
-    }
-    request.extensions_mut().insert(context);
-    next.run(request).await
+    } else {
+        inner.call(cx, request).await
+    };
+    drop(permit);
+    response
 }
 
 fn public_auth_route(path: &str) -> bool {
@@ -1719,58 +2136,36 @@ fn public_auth_route(path: &str) -> bool {
     )
 }
 
-async fn security_headers(request: Request, next: Next) -> Response {
-    let mut response = next.run(request).await;
-    let headers = response.headers_mut();
-    headers.insert(
-        HeaderName::from_static("content-security-policy"),
-        HeaderValue::from_static(CONTENT_SECURITY_POLICY),
-    );
-    headers.insert(
-        HeaderName::from_static("x-content-type-options"),
-        HeaderValue::from_static("nosniff"),
-    );
-    headers.insert(
-        HeaderName::from_static("x-frame-options"),
-        HeaderValue::from_static("DENY"),
-    );
-    headers.insert(
-        HeaderName::from_static("cross-origin-opener-policy"),
-        HeaderValue::from_static("same-origin"),
-    );
-    headers.insert(
-        HeaderName::from_static("cross-origin-resource-policy"),
-        HeaderValue::from_static("same-origin"),
-    );
-    headers.insert(
-        HeaderName::from_static("referrer-policy"),
-        // Chromium also strips the Origin on native POST forms under
-        // no-referrer. Keep same-origin form provenance without disclosing
-        // paths to other origins; the request/CSRF gates remain strict.
-        HeaderValue::from_static("same-origin"),
-    );
-    headers.insert(
-        HeaderName::from_static("permissions-policy"),
-        HeaderValue::from_static("camera=(), microphone=(), geolocation=(), payment=()"),
+fn apply_security_headers(mut response: Response) -> Response {
+    response.set_header("content-security-policy", CONTENT_SECURITY_POLICY);
+    response.set_header("x-content-type-options", "nosniff");
+    response.set_header("x-frame-options", "DENY");
+    response.set_header("cross-origin-opener-policy", "same-origin");
+    response.set_header("cross-origin-resource-policy", "same-origin");
+    // Chromium also strips the Origin on native POST forms under
+    // no-referrer. Keep same-origin form provenance without disclosing
+    // paths to other origins; the request/CSRF gates remain strict.
+    response.set_header("referrer-policy", "same-origin");
+    response.set_header(
+        "permissions-policy",
+        "camera=(), microphone=(), geolocation=(), payment=()",
     );
     // Release URLs can be reused by clients and intermediate caches. A stale
     // script must never hide current controls or call an outdated API. Static
     // assets that explicitly verified their content hash may opt into immutable
     // caching via `static_asset_response`.
-    if !headers.contains_key(header::CACHE_CONTROL) {
-        headers.insert(
-            header::CACHE_CONTROL,
-            HeaderValue::from_static("no-store, max-age=0"),
-        );
+    if !response.has_header("cache-control") {
+        response.set_header("cache-control", "no-store, max-age=0");
     }
     response
 }
 
 struct AssetMeta {
     hash12: String,
-    etag: HeaderValue,
     etag_str: String,
     href: String,
+    gzip: Option<Bytes>,
+    brotli: Option<Bytes>,
 }
 
 fn compute_asset_meta(path: &'static str, bytes: &'static [u8]) -> AssetMeta {
@@ -1782,14 +2177,15 @@ fn compute_asset_meta(path: &'static str, bytes: &'static [u8]) -> AssetMeta {
     }
     let hash12 = hex[..12].to_owned();
     let etag_str = format!("\"{hex}\"");
-    let etag = HeaderValue::from_str(etag_str.as_str())
-        .unwrap_or_else(|_| HeaderValue::from_static("\"0\""));
     let href = format!("{path}?h={hash12}");
+    let gzip = compress_bytes(ContentEncoding::Gzip, bytes);
+    let brotli = compress_bytes(ContentEncoding::Brotli, bytes);
     AssetMeta {
         hash12,
-        etag,
         etag_str,
         href,
+        gzip,
+        brotli,
     }
 }
 
@@ -1854,57 +2250,61 @@ fn terminal_js_asset() -> &'static AssetMeta {
 }
 
 fn header_matches_etag(headers: &HeaderMap, etag_str: &str) -> bool {
-    headers
-        .get(header::IF_NONE_MATCH)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| {
-            value
-                .split(',')
-                .map(str::trim)
-                .any(|tag| tag == "*" || tag.trim_start_matches("W/") == etag_str)
-        })
+    headers.get("if-none-match").is_some_and(|value| {
+        value
+            .split(',')
+            .map(str::trim)
+            .any(|tag| tag == "*" || tag.trim_start_matches("W/") == etag_str)
+    })
 }
 
 fn static_asset_response(
-    headers: &HeaderMap,
-    raw_query: &RawQuery,
+    request: &Request,
     content_type: &'static str,
     meta: &'static AssetMeta,
     body: &'static [u8],
 ) -> Response {
-    let matched_hash = raw_query
-        .0
+    let headers = HeaderMap::from_web_request(request);
+    let matched_hash = request
+        .query
         .as_deref()
         .and_then(|q| q.split('&').find_map(|pair| pair.strip_prefix("h=")))
         .is_some_and(|value| value == meta.hash12);
-    if matched_hash && header_matches_etag(headers, meta.etag_str.as_str()) {
-        let mut response = StatusCode::NOT_MODIFIED.into_response();
-        response
-            .headers_mut()
-            .insert(header::ETAG, meta.etag.clone());
-        response.headers_mut().insert(
-            header::CACHE_CONTROL,
-            HeaderValue::from_static("public, max-age=31536000, immutable"),
-        );
+    if matched_hash && header_matches_etag(&headers, meta.etag_str.as_str()) {
+        let mut response = Response::empty(StatusCode::NOT_MODIFIED);
+        response.set_header("etag", meta.etag_str.as_str());
+        response.set_header("vary", "Accept-Encoding");
+        response.set_header("cache-control", "public, max-age=31536000, immutable");
         return response;
     }
-    let mut response = text_response(StatusCode::OK, content_type, Bytes::from_static(body));
-    response
-        .headers_mut()
-        .insert(header::ETAG, meta.etag.clone());
+    let chosen = headers.get("accept-encoding").and_then(|accept| {
+        match negotiate_encoding(
+            Some(accept),
+            &[ContentEncoding::Brotli, ContentEncoding::Gzip],
+        ) {
+            Some(ContentEncoding::Brotli) => meta.brotli.as_ref().map(|b| ("br", b.clone())),
+            Some(ContentEncoding::Gzip) => meta.gzip.as_ref().map(|b| ("gzip", b.clone())),
+            _ => None,
+        }
+    });
+    let mut response = match chosen {
+        Some((encoding, compressed)) => {
+            let mut resp = text_response(StatusCode::OK, content_type, compressed);
+            resp.set_header("content-encoding", encoding);
+            resp
+        }
+        None => text_response(StatusCode::OK, content_type, Bytes::from_static(body)),
+    };
+    response.set_header("etag", meta.etag_str.as_str());
+    response.set_header("vary", "Accept-Encoding");
     if matched_hash {
-        response.headers_mut().insert(
-            header::CACHE_CONTROL,
-            HeaderValue::from_static("public, max-age=31536000, immutable"),
-        );
+        response.set_header("cache-control", "public, max-age=31536000, immutable");
     }
     response
 }
 
-async fn homepage(
-    State(state): State<AppState>,
-    Extension(base_path): Extension<RequestBasePath>,
-) -> Response {
+async fn homepage(state: AppState, request: Request) -> Response {
+    let base_path = request_base_path(&request);
     publication_response(&state.cache, |publication| {
         (
             "text/html; charset=utf-8",
@@ -1913,130 +2313,116 @@ async fn homepage(
     })
 }
 
-async fn frontend_css(headers: HeaderMap, raw_query: RawQuery) -> Response {
+async fn frontend_css(request: Request) -> Response {
     static_asset_response(
-        &headers,
-        &raw_query,
+        &request,
         "text/css; charset=utf-8",
         app_css_asset(),
         APP_CSS,
     )
 }
 
-async fn frontend_js(headers: HeaderMap, raw_query: RawQuery) -> Response {
+async fn frontend_js(request: Request) -> Response {
     static_asset_response(
-        &headers,
-        &raw_query,
+        &request,
         "text/javascript; charset=utf-8",
         app_js_asset(),
         APP_JS,
     )
 }
 
-async fn client_files_js(headers: HeaderMap, raw_query: RawQuery) -> Response {
+async fn client_files_js(request: Request) -> Response {
     static_asset_response(
-        &headers,
-        &raw_query,
+        &request,
         "text/javascript; charset=utf-8",
         client_files_asset(),
         CLIENT_FILES_JS,
     )
 }
 
-async fn accounts_js(headers: HeaderMap, raw_query: RawQuery) -> Response {
+async fn accounts_js(request: Request) -> Response {
     static_asset_response(
-        &headers,
-        &raw_query,
+        &request,
         "text/javascript; charset=utf-8",
         accounts_asset(),
         ACCOUNTS_JS,
     )
 }
 
-async fn workspace_ui_js(headers: HeaderMap, raw_query: RawQuery) -> Response {
+async fn workspace_ui_js(request: Request) -> Response {
     static_asset_response(
-        &headers,
-        &raw_query,
+        &request,
         "text/javascript; charset=utf-8",
         workspace_ui_asset(),
         WORKSPACE_UI_JS,
     )
 }
 
-async fn window_home_js(headers: HeaderMap, raw_query: RawQuery) -> Response {
+async fn window_home_js(request: Request) -> Response {
     static_asset_response(
-        &headers,
-        &raw_query,
+        &request,
         "text/javascript; charset=utf-8",
         window_home_asset(),
         WINDOW_HOME_JS,
     )
 }
 
-async fn codex_palette_js(headers: HeaderMap, raw_query: RawQuery) -> Response {
+async fn codex_palette_js(request: Request) -> Response {
     static_asset_response(
-        &headers,
-        &raw_query,
+        &request,
         "text/javascript; charset=utf-8",
         codex_palette_asset(),
         CODEX_PALETTE_JS,
     )
 }
 
-async fn terminal_copy_js(headers: HeaderMap, raw_query: RawQuery) -> Response {
+async fn terminal_copy_js(request: Request) -> Response {
     static_asset_response(
-        &headers,
-        &raw_query,
+        &request,
         "text/javascript; charset=utf-8",
         terminal_copy_asset(),
         TERMINAL_COPY_JS,
     )
 }
 
-async fn terminal_scroll_js(headers: HeaderMap, raw_query: RawQuery) -> Response {
+async fn terminal_scroll_js(request: Request) -> Response {
     static_asset_response(
-        &headers,
-        &raw_query,
+        &request,
         "text/javascript; charset=utf-8",
         terminal_scroll_asset(),
         TERMINAL_SCROLL_JS,
     )
 }
 
-async fn terminal_session_js(headers: HeaderMap, raw_query: RawQuery) -> Response {
+async fn terminal_session_js(request: Request) -> Response {
     static_asset_response(
-        &headers,
-        &raw_query,
+        &request,
         "text/javascript; charset=utf-8",
         terminal_session_asset(),
         TERMINAL_SESSION_JS,
     )
 }
 
-async fn terminal_css(headers: HeaderMap, raw_query: RawQuery) -> Response {
+async fn terminal_css(request: Request) -> Response {
     static_asset_response(
-        &headers,
-        &raw_query,
+        &request,
         "text/css; charset=utf-8",
         terminal_css_asset(),
         TERMINAL_CSS,
     )
 }
 
-async fn terminal_js(headers: HeaderMap, raw_query: RawQuery) -> Response {
+async fn terminal_js(request: Request) -> Response {
     static_asset_response(
-        &headers,
-        &raw_query,
+        &request,
         "text/javascript; charset=utf-8",
         terminal_js_asset(),
         TERMINAL_JS,
     )
 }
 
-async fn setup_page(
-    State(state): State<AppState>,
-    Extension(base_path): Extension<RequestBasePath>,
-) -> Response {
+async fn setup_page(state: AppState, request: Request) -> Response {
+    let base_path = request_base_path(&request);
     let Some(auth) = state.auth.as_ref() else {
         return not_found_response(false);
     };
@@ -2047,10 +2433,8 @@ async fn setup_page(
     }
 }
 
-async fn login_page(
-    State(state): State<AppState>,
-    Extension(base_path): Extension<RequestBasePath>,
-) -> Response {
+async fn login_page(state: AppState, request: Request) -> Response {
+    let base_path = request_base_path(&request);
     let Some(auth) = state.auth.as_ref() else {
         return not_found_response(false);
     };
@@ -2061,22 +2445,16 @@ async fn login_page(
     }
 }
 
-async fn setup_submit(
-    State(state): State<AppState>,
-    Extension(base_path): Extension<RequestBasePath>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    password_submit(state, headers, body, PasswordPage::Setup, base_path).await
+async fn setup_submit(state: AppState, request: Request) -> Response {
+    let base_path = request_base_path(&request);
+    let headers = HeaderMap::from_web_request(&request);
+    password_submit(state, headers, request.body, PasswordPage::Setup, base_path).await
 }
 
-async fn login_submit(
-    State(state): State<AppState>,
-    Extension(base_path): Extension<RequestBasePath>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    password_submit(state, headers, body, PasswordPage::Login, base_path).await
+async fn login_submit(state: AppState, request: Request) -> Response {
+    let base_path = request_base_path(&request);
+    let headers = HeaderMap::from_web_request(&request);
+    password_submit(state, headers, request.body, PasswordPage::Login, base_path).await
 }
 
 async fn password_submit(
@@ -2131,16 +2509,15 @@ async fn password_submit(
             base_path,
         );
     }
-    let permit = match Arc::clone(&state.password_slots).try_acquire_owned() {
-        Ok(value) => value,
-        Err(_) => return password_capacity_response(),
+    let Some(permit) = state.password_slots.try_acquire_owned() else {
+        return password_capacity_response();
     };
     let operation_auth = Arc::clone(auth);
     let cookie_auth = Arc::clone(auth);
     let password = form.password;
     let device_label = form.device_label;
     let now_ms = unix_ms();
-    let operation = tokio::task::spawn_blocking(move || {
+    let operation = spawn_blocking(move || {
         let _permit = permit;
         match page {
             PasswordPage::Setup => {
@@ -2153,9 +2530,8 @@ async fn password_submit(
     })
     .await;
     let session = match operation {
-        Ok(Ok(value)) => value,
-        Ok(Err(error)) => return password_error_response(error, page, base_path),
-        Err(_error) => return internal_error_response(),
+        Ok(value) => value,
+        Err(error) => return password_error_response(error, page, base_path),
     };
     authenticated_session_redirect(cookie_auth.as_ref(), &session, "/")
 }
@@ -2171,15 +2547,12 @@ fn authenticated_session_redirect(
     };
     let mut response = redirect_response(location);
     for cookie in cookies {
-        response.headers_mut().append(header::SET_COOKIE, cookie);
+        response.append_set_cookie(cookie);
     }
     response
 }
 
-async fn pairing_page(
-    State(state): State<AppState>,
-    Extension(_base_path): Extension<RequestBasePath>,
-) -> Response {
+async fn pairing_page(state: AppState, _request: Request) -> Response {
     let Some(auth) = state.auth.as_ref() else {
         return not_found_response(false);
     };
@@ -2190,19 +2563,16 @@ async fn pairing_page(
     }
 }
 
-async fn pairing_submit(
-    State(state): State<AppState>,
-    Extension(base_path): Extension<RequestBasePath>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
+async fn pairing_submit(state: AppState, request: Request) -> Response {
+    let base_path = request_base_path(&request);
+    let headers = HeaderMap::from_web_request(&request);
     let Some(auth) = state.auth.as_ref() else {
         return not_found_response(false);
     };
     if !form_content_type(&headers) {
         return bad_request_response("invalid pairing request");
     }
-    let invitation_secret = match parse_pairing_form(&body) {
+    let invitation_secret = match parse_pairing_form(&request.body) {
         Ok(value) => value,
         Err(()) => return bad_request_response("invalid pairing request"),
     };
@@ -2216,19 +2586,16 @@ async fn pairing_submit(
     };
     let mut response = redirect_response("/");
     for cookie in cookies {
-        response.headers_mut().append(header::SET_COOKIE, cookie);
+        response.append_set_cookie(cookie);
     }
     response
 }
 
-async fn session_info(
-    State(state): State<AppState>,
-    context: Option<Extension<SessionContext>>,
-) -> Response {
+async fn session_info(state: AppState, request: Request) -> Response {
     if state.auth.is_none() {
         return not_found_response(true);
     }
-    let Some(Extension(context)) = context else {
+    let Some(context) = request_session(&request) else {
         return internal_error_response();
     };
     json_response(
@@ -2244,14 +2611,11 @@ async fn session_info(
     )
 }
 
-async fn logout(
-    State(state): State<AppState>,
-    context: Option<Extension<SessionContext>>,
-) -> Response {
+async fn logout(state: AppState, request: Request) -> Response {
     let Some(auth) = state.auth.as_ref() else {
         return not_found_response(true);
     };
-    let Some(Extension(context)) = context else {
+    let Some(context) = request_session(&request) else {
         return internal_error_response();
     };
     if let Err(error) = auth.revoke_session(context.session_id(), unix_ms()) {
@@ -2269,19 +2633,16 @@ async fn logout(
         },
     );
     for cookie in cookies {
-        response.headers_mut().append(header::SET_COOKIE, cookie);
+        response.append_set_cookie(cookie);
     }
     response
 }
 
-async fn devices(
-    State(state): State<AppState>,
-    context: Option<Extension<SessionContext>>,
-) -> Response {
+async fn devices(state: AppState, request: Request) -> Response {
     let Some(auth) = state.auth.as_ref() else {
         return not_found_response(true);
     };
-    let Some(Extension(context)) = context else {
+    let Some(context) = request_session(&request) else {
         return internal_error_response();
     };
     let records = match auth.devices() {
@@ -2307,18 +2668,18 @@ async fn devices(
     )
 }
 
-async fn revoke_device(
-    State(state): State<AppState>,
-    context: Option<Extension<SessionContext>>,
-    AxumPath(device_id): AxumPath<String>,
-) -> Response {
+async fn revoke_device(state: AppState, request: Request) -> Response {
     let Some(auth) = state.auth.as_ref() else {
         return not_found_response(true);
     };
-    let Some(Extension(context)) = context else {
+    let Some(context) = request_session(&request) else {
         return internal_error_response();
     };
-    let device_id = match AuthenticatedDeviceId::parse(device_id.as_str()) {
+    let device_id = match path_param(&request, "device_id") {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let device_id = match AuthenticatedDeviceId::parse(device_id) {
         Ok(value) => value,
         Err(_error) => return not_found_response(true),
     };
@@ -2347,17 +2708,18 @@ async fn revoke_device(
             Err(error) => return authentication_error_response(error, DEVICES_PATH),
         };
         for cookie in cookies {
-            response.headers_mut().append(header::SET_COOKIE, cookie);
+            response.append_set_cookie(cookie);
         }
     }
     response
 }
 
-async fn window_page(
-    State(state): State<AppState>,
-    Extension(base_path): Extension<RequestBasePath>,
-    AxumPath(slug): AxumPath<String>,
-) -> Response {
+async fn window_page(state: AppState, request: Request) -> Response {
+    let base_path = request_base_path(&request);
+    let slug = match path_param(&request, "slug") {
+        Ok(value) => value.to_owned(),
+        Err(response) => return response,
+    };
     publication_response(&state.cache, |publication| {
         publication.windows.get(&slug).map_or_else(
             || {
@@ -2377,14 +2739,15 @@ async fn window_page(
     .with_status_if_missing(&state.cache, &slug, false)
 }
 
-async fn api_snapshot(State(state): State<AppState>, headers: HeaderMap) -> Response {
+async fn api_snapshot(state: AppState, request: Request) -> Response {
+    let headers = HeaderMap::from_web_request(&request);
     snapshot_json_response(
         &headers,
         &state.cache,
         |publication| {
             Some((
                 publication.full_json.clone(),
-                &publication.full_etag,
+                publication.full_json_gzip.clone(),
                 publication.full_etag_str.as_str(),
             ))
         },
@@ -2392,11 +2755,12 @@ async fn api_snapshot(State(state): State<AppState>, headers: HeaderMap) -> Resp
     )
 }
 
-async fn api_window(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    AxumPath(slug): AxumPath<String>,
-) -> Response {
+async fn api_window(state: AppState, request: Request) -> Response {
+    let headers = HeaderMap::from_web_request(&request);
+    let slug = match path_param(&request, "slug") {
+        Ok(value) => value.to_owned(),
+        Err(response) => return response,
+    };
     snapshot_json_response(
         &headers,
         &state.cache,
@@ -2404,7 +2768,7 @@ async fn api_window(
             publication.windows.get(&slug).map(|window| {
                 (
                     window.json.clone(),
-                    &window.etag,
+                    window.json_gzip.clone(),
                     window.etag_str.as_str(),
                 )
             })
@@ -2450,12 +2814,12 @@ struct ResolvedPane {
 
 fn terminal_context(
     state: &AppState,
-    context: Option<Extension<SessionContext>>,
+    context: Option<SessionContext>,
 ) -> Result<(Arc<TerminalService>, SessionContext), Box<Response>> {
     let Some(terminal) = state.terminal.as_ref() else {
         return Err(Box::new(not_found_response(true)));
     };
-    let Some(Extension(context)) = context else {
+    let Some(context) = context else {
         return Err(Box::new(internal_error_response()));
     };
     Ok((Arc::clone(terminal), context))
@@ -2485,10 +2849,17 @@ fn stream_controller_actor(context: &SessionContext) -> Result<String, Box<Respo
     Ok(actor)
 }
 
-fn resolve_pane(cache: &SnapshotCache, slug: &str, pane_id: &str) -> Result<ResolvedPane, Box<Response>> {
+fn resolve_pane(
+    cache: &SnapshotCache,
+    slug: &str,
+    pane_id: &str,
+) -> Result<ResolvedPane, Box<Response>> {
     let pane = resolve_saved_pane(cache, slug, pane_id)?;
     if pane.tmux_target.is_empty() {
-        return Err(Box::new(json_error_response(StatusCode::CONFLICT, "pane-has-no-tmux-target")));
+        return Err(Box::new(json_error_response(
+            StatusCode::CONFLICT,
+            "pane-has-no-tmux-target",
+        )));
     }
     Ok(pane)
 }
@@ -2604,7 +2975,7 @@ struct TabMutationRequest {
 
 fn tab_action_context(
     state: &AppState,
-    context: Option<Extension<SessionContext>>,
+    context: Option<&SessionContext>,
 ) -> Result<Arc<TabActionService>, Box<Response>> {
     if context.is_none() {
         return Err(Box::new(internal_error_response()));
@@ -2615,12 +2986,12 @@ fn tab_action_context(
     Ok(Arc::clone(actions))
 }
 
-async fn management(
-    State(state): State<AppState>,
-    context: Option<Extension<SessionContext>>,
-    headers: HeaderMap,
-    Json(mut request): Json<serde_json::Value>,
-) -> Response {
+async fn management(state: AppState, http_request: Request) -> Response {
+    let context = request_session(&http_request);
+    let mut request: serde_json::Value = match parse_json_body(&http_request) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
     if request.get("_actor_session").is_some() {
         return json_response(
             StatusCode::BAD_REQUEST,
@@ -2631,9 +3002,7 @@ async fn management(
         || request.get("operation").and_then(serde_json::Value::as_str) == Some("create-window")
             && (request.get("workspace_id").is_some() || request.get("workspace_path").is_some())
     {
-        let mut bridge = Request::new(Body::from(request.to_string()));
-        *bridge.headers_mut() = headers;
-        return staging_http::operate(State(state), context, bridge).await;
+        return staging_http::operate(state, context, http_request).await;
     }
     if matches!(
         request.get("operation").and_then(serde_json::Value::as_str),
@@ -2653,12 +3022,12 @@ async fn management(
                 &serde_json::json!({"ok":false,"error":"creation request ID required"}),
             );
         }
-        let Some(Extension(ref session)) = context else {
+        let Some(ref session) = context else {
             return forbidden_response("authentication is required");
         };
         request["_actor_session"] = session.session_id().as_str().into();
     }
-    let actions = match tab_action_context(&state, context) {
+    let actions = match tab_action_context(&state, context.as_ref()) {
         Ok(value) => value,
         Err(response) => return *response,
     };
@@ -2673,15 +3042,19 @@ async fn management(
     }
 }
 
-async fn tab_create(
-    State(state): State<AppState>,
-    context: Option<Extension<SessionContext>>,
-    AxumPath(slug): AxumPath<String>,
-    Json(request): Json<NewTabRequest>,
-) -> Response {
-    let actions = match tab_action_context(&state, context) {
+async fn tab_create(state: AppState, http_request: Request) -> Response {
+    let context = request_session(&http_request);
+    let actions = match tab_action_context(&state, context.as_ref()) {
         Ok(value) => value,
         Err(response) => return *response,
+    };
+    let slug = match path_param(&http_request, "slug") {
+        Ok(value) => value.to_owned(),
+        Err(response) => return response,
+    };
+    let request: NewTabRequest = match parse_json_body(&http_request) {
+        Ok(value) => value,
+        Err(response) => return response,
     };
     let window = match resolve_window(&state.cache, slug.as_str()) {
         Ok(value) => value,
@@ -2715,16 +3088,17 @@ async fn tab_create(
     }
 }
 
-async fn tab_hidden(
-    State(state): State<AppState>,
-    context: Option<Extension<SessionContext>>,
-    AxumPath(slug): AxumPath<String>,
-) -> Response {
-    let actions = match tab_action_context(&state, context) {
+async fn tab_hidden(state: AppState, request: Request) -> Response {
+    let context = request_session(&request);
+    let actions = match tab_action_context(&state, context.as_ref()) {
         Ok(value) => value,
         Err(response) => return *response,
     };
-    let window = match resolve_window(&state.cache, &slug) {
+    let slug = match path_param(&request, "slug") {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let window = match resolve_window(&state.cache, slug) {
         Ok(value) => value,
         Err(response) => return *response,
     };
@@ -2734,14 +3108,19 @@ async fn tab_hidden(
     }
 }
 
-async fn tab_restore(
-    State(state): State<AppState>,
-    context: Option<Extension<SessionContext>>,
-    AxumPath((slug, session_id)): AxumPath<(String, String)>,
-) -> Response {
-    let actions = match tab_action_context(&state, context) {
+async fn tab_restore(state: AppState, request: Request) -> Response {
+    let context = request_session(&request);
+    let actions = match tab_action_context(&state, context.as_ref()) {
         Ok(value) => value,
         Err(response) => return *response,
+    };
+    let slug = match path_param(&request, "slug") {
+        Ok(value) => value.to_owned(),
+        Err(response) => return response,
+    };
+    let session_id = match path_param(&request, "session_id") {
+        Ok(value) => value.to_owned(),
+        Err(response) => return response,
     };
     let window = match resolve_window(&state.cache, &slug) {
         Ok(value) => value,
@@ -2758,15 +3137,23 @@ async fn tab_restore(
     }
 }
 
-async fn tab_mutate(
-    State(state): State<AppState>,
-    context: Option<Extension<SessionContext>>,
-    AxumPath((slug, pane_id)): AxumPath<(String, String)>,
-    Json(request): Json<TabMutationRequest>,
-) -> Response {
-    let actions = match tab_action_context(&state, context) {
+async fn tab_mutate(state: AppState, http_request: Request) -> Response {
+    let context = request_session(&http_request);
+    let actions = match tab_action_context(&state, context.as_ref()) {
         Ok(value) => value,
         Err(response) => return *response,
+    };
+    let slug = match path_param(&http_request, "slug") {
+        Ok(value) => value.to_owned(),
+        Err(response) => return response,
+    };
+    let pane_id = match path_param(&http_request, "pane_id") {
+        Ok(value) => value.to_owned(),
+        Err(response) => return response,
+    };
+    let request: TabMutationRequest = match parse_json_body(&http_request) {
+        Ok(value) => value,
+        Err(response) => return response,
     };
     let pane = match resolve_pane(&state.cache, slug.as_str(), pane_id.as_str()) {
         Ok(value) => value,
@@ -2830,22 +3217,24 @@ fn tab_action_error_response(error: TabActionError) -> Response {
     };
     let mut response = json_error_response(status, code);
     if status == StatusCode::SERVICE_UNAVAILABLE {
-        response
-            .headers_mut()
-            .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+        response.set_header("retry-after", "1");
     }
     response
 }
 
-async fn terminal_page(
-    State(state): State<AppState>,
-    Extension(base_path): Extension<RequestBasePath>,
-    context: Option<Extension<SessionContext>>,
-    AxumPath((slug, pane_id)): AxumPath<(String, String)>,
-) -> Response {
-    if terminal_context(&state, context).is_err() {
+async fn terminal_page(state: AppState, request: Request) -> Response {
+    let base_path = request_base_path(&request);
+    if terminal_context(&state, request_session(&request)).is_err() {
         return not_found_response(false);
     }
+    let slug = match path_param(&request, "slug") {
+        Ok(value) => value.to_owned(),
+        Err(response) => return response,
+    };
+    let pane_id = match path_param(&request, "pane_id") {
+        Ok(value) => value.to_owned(),
+        Err(response) => return response,
+    };
     let pane = match resolve_pane(&state.cache, slug.as_str(), pane_id.as_str()) {
         Ok(value) => value,
         Err(response) => return *response,
@@ -2900,29 +3289,101 @@ async fn terminal_page(
 }
 
 fn websocket_protocol_allowed(headers: &HeaderMap) -> bool {
-    headers
-        .get(header::SEC_WEBSOCKET_PROTOCOL)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| {
-            value
-                .split(',')
-                .any(|protocol| protocol.trim() == "termdeck.terminal.v1")
-        })
+    headers.get("sec-websocket-protocol").is_some_and(|value| {
+        value
+            .split(',')
+            .any(|protocol| protocol.trim() == "termdeck.terminal.v1")
+    })
 }
 
-async fn terminal_websocket(
-    State(state): State<AppState>,
-    context: Option<Extension<SessionContext>>,
-    AxumPath((slug, pane_id)): AxumPath<(String, String)>,
-    headers: HeaderMap,
-    websocket: WebSocketUpgrade,
-) -> Response {
+/// Checks if the client offered an RFC 7692 `permessage-deflate` profile
+/// compatible with `asupersync`'s bounded 15-bit no-context-takeover codec.
+/// Incompatible offers gracefully degrade to uncompressed WebSocket.
+fn supports_permessage_deflate(headers: &HeaderMap) -> bool {
+    let Some(header) = headers.get("sec-websocket-extensions") else {
+        return false;
+    };
+    header.split(',').any(|offer| {
+        let mut fields = offer.split(';').map(str::trim);
+        if fields.next() != Some("permessage-deflate") {
+            return false;
+        }
+        let mut seen_server_no_ctx = false;
+        let mut seen_client_no_ctx = false;
+        let mut seen_server_win = false;
+        let mut seen_client_win = false;
+        for field in fields {
+            if field.is_empty() {
+                continue;
+            }
+            let (name, value) = field
+                .split_once('=')
+                .map_or((field, None), |(k, v)| (k.trim(), Some(v.trim())));
+            let is_fifteen = |v: &str| v.trim_matches('"') == "15";
+            match name {
+                "server_no_context_takeover" if value.is_none() && !seen_server_no_ctx => {
+                    seen_server_no_ctx = true;
+                }
+                "client_no_context_takeover" if value.is_none() && !seen_client_no_ctx => {
+                    seen_client_no_ctx = true;
+                }
+                "server_max_window_bits" if value.is_some_and(is_fifteen) && !seen_server_win => {
+                    seen_server_win = true;
+                }
+                "client_max_window_bits"
+                    if !seen_client_win && (value.is_none() || value.is_some_and(is_fifteen)) =>
+                {
+                    seen_client_win = true;
+                }
+                _ => return false,
+            }
+        }
+        true
+    })
+}
+
+fn is_local_or_private_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+        IpAddr::V6(v6) => v6.is_loopback() || v6.is_unique_local() || v6.is_unicast_link_local(),
+    }
+}
+
+/// Enable RFC 7692 `permessage-deflate` only for WAN/proxied links (such as
+/// Cloudflare `/t1000` or public `X-Forwarded-For`), skipping pure-Rust deflate
+/// overhead on direct loopback and gigabit LAN sockets (adapted from t3code).
+fn should_enable_websocket_deflate(headers: &HeaderMap) -> bool {
+    if !supports_permessage_deflate(headers) {
+        return false;
+    }
+    if headers.get(FORWARDED_PREFIX_HEADER) == Some(EXTERNAL_BASE_PATH) {
+        return true;
+    }
+    if let Some(forwarded) = headers.get("x-forwarded-for") {
+        let first = forwarded.split(',').next().map_or("", str::trim);
+        if let Ok(ip) = IpAddr::from_str(first) {
+            return !is_local_or_private_ip(ip);
+        }
+    }
+    false
+}
+
+async fn terminal_websocket(state: AppState, request: Request) -> Response {
+    let headers = HeaderMap::from_web_request(&request);
     if !websocket_protocol_allowed(&headers) {
         return json_error_response(StatusCode::BAD_REQUEST, "terminal-protocol-required");
     }
-    let (terminal, context) = match terminal_context(&state, context) {
+    let (terminal, context) = match terminal_context(&state, request_session(&request)) {
         Ok(value) => value,
         Err(response) => return *response,
+    };
+    let slug = match path_param(&request, "slug") {
+        Ok(value) => value.to_owned(),
+        Err(response) => return response,
+    };
+    let pane_id = match path_param(&request, "pane_id") {
+        Ok(value) => value.to_owned(),
+        Err(response) => return response,
     };
     let pane = match resolve_pane(&state.cache, slug.as_str(), pane_id.as_str()) {
         Ok(value) => value,
@@ -2935,13 +3396,27 @@ async fn terminal_websocket(
     let Some(auth) = state.auth else {
         return internal_error_response();
     };
+    let Some(runtime) = state.runtime else {
+        return internal_error_response();
+    };
+    let enable_deflate = should_enable_websocket_deflate(&headers);
+    let mut websocket = match WebSocketUpgrade::from_request(request) {
+        Ok(value) => value,
+        Err(_) => return json_error_response(StatusCode::BAD_REQUEST, "invalid-websocket-upgrade"),
+    };
+    if enable_deflate {
+        websocket = websocket.extensions(["permessage-deflate"]);
+    }
     let activity = state.activity.clone();
     websocket
         .protocols(["termdeck.terminal.v1"])
-        .on_upgrade(move |socket| async move {
+        .skip_origin_check()
+        .on_upgrade(move |cx, socket| async move {
             let _stream_guard = activity.enter_stream();
             run_terminal_socket(
+                cx,
                 socket,
+                runtime,
                 terminal,
                 StreamPane {
                     journal_id: pane.session_id.unwrap_or_else(|| pane_id.clone()),
@@ -2957,46 +3432,89 @@ async fn terminal_websocket(
         })
 }
 
-async fn terminal_recording(
-    State(state): State<AppState>,
-    context: Option<Extension<SessionContext>>,
-    AxumPath((slug, pane_id)): AxumPath<(String, String)>,
-    RawQuery(query): RawQuery,
-) -> Response {
-    let (terminal, context) = match terminal_context(&state, context) { Ok(value) => value, Err(response) => return *response };
-    let pane = match resolve_saved_pane(&state.cache, &slug, &pane_id) { Ok(value) => value, Err(response) => return *response };
+async fn terminal_recording(state: AppState, request: Request) -> Response {
+    let (terminal, context) = match terminal_context(&state, request_session(&request)) {
+        Ok(value) => value,
+        Err(response) => return *response,
+    };
+    let slug = match path_param(&request, "slug") {
+        Ok(value) => value.to_owned(),
+        Err(response) => return response,
+    };
+    let pane_id = match path_param(&request, "pane_id") {
+        Ok(value) => value.to_owned(),
+        Err(response) => return response,
+    };
+    let pane = match resolve_saved_pane(&state.cache, &slug, &pane_id) {
+        Ok(value) => value,
+        Err(response) => return *response,
+    };
     let journal_id = pane.session_id.unwrap_or(pane_id);
     let mut generation = None;
     let mut offset = None;
-    for part in query.as_deref().unwrap_or("").split('&').filter(|part| !part.is_empty()) {
+    for part in request
+        .query
+        .as_deref()
+        .unwrap_or("")
+        .split('&')
+        .filter(|part| !part.is_empty())
+    {
         match part.split_once('=') {
-            Some(("generation", value)) if generation.is_none() && value.len() <= 128 => generation = Some(value.to_owned()),
-            Some(("offset", value)) if offset.is_none() => match value.parse::<u64>() { Ok(value) => offset = Some(value), Err(_) => return json_error_response(StatusCode::BAD_REQUEST, "invalid-recording-position") },
-            _ => return json_error_response(StatusCode::BAD_REQUEST, "invalid-recording-position"),
+            Some(("generation", value)) if generation.is_none() && value.len() <= 128 => {
+                generation = Some(value.to_owned())
+            }
+            Some(("offset", value)) if offset.is_none() => match value.parse::<u64>() {
+                Ok(value) => offset = Some(value),
+                Err(_) => {
+                    return json_error_response(
+                        StatusCode::BAD_REQUEST,
+                        "invalid-recording-position",
+                    );
+                }
+            },
+            _ => {
+                return json_error_response(StatusCode::BAD_REQUEST, "invalid-recording-position");
+            }
         }
     }
-    let Some(root) = terminal.output_journal_root.clone() else { return json_error_response(StatusCode::SERVICE_UNAVAILABLE, "recording-unavailable"); };
-    let result = tokio::task::spawn_blocking(move || output_journal::read_page(&root, &journal_id, generation, offset.unwrap_or(8))).await;
-    let Some(auth) = state.auth.as_ref() else { return json_error_response(StatusCode::UNAUTHORIZED, "authentication-required"); };
+    let Some(root) = terminal.output_journal_root.clone() else {
+        return json_error_response(StatusCode::SERVICE_UNAVAILABLE, "recording-unavailable");
+    };
+    let result = spawn_blocking(move || {
+        output_journal::read_page(&root, &journal_id, generation, offset.unwrap_or(8))
+    })
+    .await;
+    let Some(auth) = state.auth.as_ref() else {
+        return json_error_response(StatusCode::UNAUTHORIZED, "authentication-required");
+    };
     let auth = Arc::clone(auth);
-    if !matches!(tokio::task::spawn_blocking(move || auth.require_session(&context, unix_ms())).await, Ok(Ok(_))) {
+    if spawn_blocking(move || auth.require_session(&context, unix_ms()))
+        .await
+        .is_err()
+    {
         return json_error_response(StatusCode::UNAUTHORIZED, "authentication-required");
     }
     match result {
-        Ok(Ok(page)) => json_response(StatusCode::OK, &page),
-        Ok(Err(error)) if error.kind() == std::io::ErrorKind::NotFound => json_error_response(StatusCode::NOT_FOUND, "recording-not-found"),
+        Ok(page) => json_response(StatusCode::OK, &page),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            json_error_response(StatusCode::NOT_FOUND, "recording-not-found")
+        }
         _ => json_error_response(StatusCode::CONFLICT, "recording-unreadable"),
     }
 }
 
-async fn terminal_capture(
-    State(state): State<AppState>,
-    context: Option<Extension<SessionContext>>,
-    AxumPath((slug, pane_id)): AxumPath<(String, String)>,
-) -> Response {
-    let (terminal, _context) = match terminal_context(&state, context) {
+async fn terminal_capture(state: AppState, request: Request) -> Response {
+    let (terminal, _context) = match terminal_context(&state, request_session(&request)) {
         Ok(value) => value,
         Err(response) => return *response,
+    };
+    let slug = match path_param(&request, "slug") {
+        Ok(value) => value.to_owned(),
+        Err(response) => return response,
+    };
+    let pane_id = match path_param(&request, "pane_id") {
+        Ok(value) => value.to_owned(),
+        Err(response) => return response,
     };
     let pane = match resolve_pane(&state.cache, slug.as_str(), pane_id.as_str()) {
         Ok(value) => value,
@@ -3011,14 +3529,18 @@ async fn terminal_capture(
     }
 }
 
-async fn terminal_control_status(
-    State(state): State<AppState>,
-    context: Option<Extension<SessionContext>>,
-    AxumPath((slug, pane_id)): AxumPath<(String, String)>,
-) -> Response {
-    let (terminal, context) = match terminal_context(&state, context) {
+async fn terminal_control_status(state: AppState, request: Request) -> Response {
+    let (terminal, context) = match terminal_context(&state, request_session(&request)) {
         Ok(value) => value,
         Err(response) => return *response,
+    };
+    let slug = match path_param(&request, "slug") {
+        Ok(value) => value.to_owned(),
+        Err(response) => return response,
+    };
+    let pane_id = match path_param(&request, "pane_id") {
+        Ok(value) => value.to_owned(),
+        Err(response) => return response,
     };
     if let Err(response) = resolve_pane(&state.cache, slug.as_str(), pane_id.as_str()) {
         return *response;
@@ -3033,15 +3555,22 @@ async fn terminal_control_status(
     }
 }
 
-async fn terminal_control_acquire(
-    State(state): State<AppState>,
-    context: Option<Extension<SessionContext>>,
-    AxumPath((slug, pane_id)): AxumPath<(String, String)>,
-    Json(request): Json<TerminalControlRequest>,
-) -> Response {
-    let (terminal, context) = match terminal_context(&state, context) {
+async fn terminal_control_acquire(state: AppState, http_request: Request) -> Response {
+    let (terminal, context) = match terminal_context(&state, request_session(&http_request)) {
         Ok(value) => value,
         Err(response) => return *response,
+    };
+    let slug = match path_param(&http_request, "slug") {
+        Ok(value) => value.to_owned(),
+        Err(response) => return response,
+    };
+    let pane_id = match path_param(&http_request, "pane_id") {
+        Ok(value) => value.to_owned(),
+        Err(response) => return response,
+    };
+    let request: TerminalControlRequest = match parse_json_body(&http_request) {
+        Ok(value) => value,
+        Err(response) => return response,
     };
     if let Err(response) = resolve_pane(&state.cache, slug.as_str(), pane_id.as_str()) {
         return *response;
@@ -3061,14 +3590,18 @@ async fn terminal_control_acquire(
     }
 }
 
-async fn terminal_control_heartbeat(
-    State(state): State<AppState>,
-    context: Option<Extension<SessionContext>>,
-    AxumPath((slug, pane_id)): AxumPath<(String, String)>,
-) -> Response {
-    let (terminal, context) = match terminal_context(&state, context) {
+async fn terminal_control_heartbeat(state: AppState, request: Request) -> Response {
+    let (terminal, context) = match terminal_context(&state, request_session(&request)) {
         Ok(value) => value,
         Err(response) => return *response,
+    };
+    let slug = match path_param(&request, "slug") {
+        Ok(value) => value.to_owned(),
+        Err(response) => return response,
+    };
+    let pane_id = match path_param(&request, "pane_id") {
+        Ok(value) => value.to_owned(),
+        Err(response) => return response,
     };
     if let Err(response) = resolve_pane(&state.cache, slug.as_str(), pane_id.as_str()) {
         return *response;
@@ -3083,14 +3616,18 @@ async fn terminal_control_heartbeat(
     }
 }
 
-async fn terminal_control_release(
-    State(state): State<AppState>,
-    context: Option<Extension<SessionContext>>,
-    AxumPath((slug, pane_id)): AxumPath<(String, String)>,
-) -> Response {
-    let (terminal, context) = match terminal_context(&state, context) {
+async fn terminal_control_release(state: AppState, request: Request) -> Response {
+    let (terminal, context) = match terminal_context(&state, request_session(&request)) {
         Ok(value) => value,
         Err(response) => return *response,
+    };
+    let slug = match path_param(&request, "slug") {
+        Ok(value) => value.to_owned(),
+        Err(response) => return response,
+    };
+    let pane_id = match path_param(&request, "pane_id") {
+        Ok(value) => value.to_owned(),
+        Err(response) => return response,
     };
     if let Err(response) = resolve_pane(&state.cache, slug.as_str(), pane_id.as_str()) {
         return *response;
@@ -3105,15 +3642,22 @@ async fn terminal_control_release(
     }
 }
 
-async fn terminal_input_text(
-    State(state): State<AppState>,
-    context: Option<Extension<SessionContext>>,
-    AxumPath((slug, pane_id)): AxumPath<(String, String)>,
-    Json(request): Json<TerminalTextRequest>,
-) -> Response {
-    let (terminal, context) = match terminal_context(&state, context) {
+async fn terminal_input_text(state: AppState, http_request: Request) -> Response {
+    let (terminal, context) = match terminal_context(&state, request_session(&http_request)) {
         Ok(value) => value,
         Err(response) => return *response,
+    };
+    let slug = match path_param(&http_request, "slug") {
+        Ok(value) => value.to_owned(),
+        Err(response) => return response,
+    };
+    let pane_id = match path_param(&http_request, "pane_id") {
+        Ok(value) => value.to_owned(),
+        Err(response) => return response,
+    };
+    let request: TerminalTextRequest = match parse_json_body(&http_request) {
+        Ok(value) => value,
+        Err(response) => return response,
     };
     let pane = match resolve_pane(&state.cache, slug.as_str(), pane_id.as_str()) {
         Ok(value) => value,
@@ -3136,15 +3680,22 @@ async fn terminal_input_text(
     }
 }
 
-async fn terminal_input_key(
-    State(state): State<AppState>,
-    context: Option<Extension<SessionContext>>,
-    AxumPath((slug, pane_id)): AxumPath<(String, String)>,
-    Json(request): Json<TerminalKeyRequest>,
-) -> Response {
-    let (terminal, context) = match terminal_context(&state, context) {
+async fn terminal_input_key(state: AppState, http_request: Request) -> Response {
+    let (terminal, context) = match terminal_context(&state, request_session(&http_request)) {
         Ok(value) => value,
         Err(response) => return *response,
+    };
+    let slug = match path_param(&http_request, "slug") {
+        Ok(value) => value.to_owned(),
+        Err(response) => return response,
+    };
+    let pane_id = match path_param(&http_request, "pane_id") {
+        Ok(value) => value.to_owned(),
+        Err(response) => return response,
+    };
+    let request: TerminalKeyRequest = match parse_json_body(&http_request) {
+        Ok(value) => value,
+        Err(response) => return response,
     };
     let pane = match resolve_pane(&state.cache, slug.as_str(), pane_id.as_str()) {
         Ok(value) => value,
@@ -3171,17 +3722,12 @@ async fn terminal_input_key(
     }
 }
 
-async fn terminal_clipboard_image(
-    State(state): State<AppState>,
-    context: Option<Extension<SessionContext>>,
-    AxumPath((slug, pane_id)): AxumPath<(String, String)>,
-    request: Request,
-) -> Response {
+async fn terminal_clipboard_image(state: AppState, request: Request) -> Response {
     use clipboard_image::{
         ChunkOutcome, ClipboardImageError, MAX_CLIPBOARD_IMAGE_CHUNK_BYTES, valid_upload_id,
     };
 
-    let (terminal, context) = match terminal_context(&state, context) {
+    let (terminal, context) = match terminal_context(&state, request_session(&request)) {
         Ok(value) => value,
         Err(response) => return *response,
     };
@@ -3190,6 +3736,14 @@ async fn terminal_clipboard_image(
             StatusCode::SERVICE_UNAVAILABLE,
             "clipboard-image-unavailable",
         );
+    };
+    let slug = match path_param(&request, "slug") {
+        Ok(value) => value.to_owned(),
+        Err(response) => return response,
+    };
+    let pane_id = match path_param(&request, "pane_id") {
+        Ok(value) => value.to_owned(),
+        Err(response) => return response,
     };
     let _pane = match resolve_pane(&state.cache, slug.as_str(), pane_id.as_str()) {
         Ok(value) => value,
@@ -3205,41 +3759,37 @@ async fn terminal_clipboard_image(
         Err(error) => return terminal_error_response(error),
     }
 
-    let upload_id = match request.headers().get("x-termdeck-upload-id") {
-        Some(value) => match value.to_str() {
-            Ok(id) if valid_upload_id(id) => Some(id.to_owned()),
-            _ => return json_error_response(StatusCode::BAD_REQUEST, "invalid-upload-id"),
+    let headers = HeaderMap::from_web_request(&request);
+    let upload_id = match headers.get("x-termdeck-upload-id") {
+        Some(id) if valid_upload_id(id) => Some(id.to_owned()),
+        Some(_) => return json_error_response(StatusCode::BAD_REQUEST, "invalid-upload-id"),
+        None => None,
+    };
+    let upload_offset = match headers.get("x-termdeck-upload-offset") {
+        Some(value) => match value.parse::<u64>() {
+            Ok(offset) => Some(offset),
+            Err(_) => return json_error_response(StatusCode::BAD_REQUEST, "invalid-upload-offset"),
         },
         None => None,
     };
-    let upload_offset = match request.headers().get("x-termdeck-upload-offset") {
-        Some(value) => match value.to_str().ok().and_then(|s| s.parse::<u64>().ok()) {
-            Some(offset) => Some(offset),
-            None => return json_error_response(StatusCode::BAD_REQUEST, "invalid-upload-offset"),
-        },
-        None => None,
-    };
-    let upload_final = match request.headers().get("x-termdeck-upload-final") {
-        Some(value) => match value.to_str() {
-            Ok("1") => Some(true),
-            Ok("0") => Some(false),
-            _ => return json_error_response(StatusCode::BAD_REQUEST, "invalid-upload-final"),
-        },
+    let upload_final = match headers.get("x-termdeck-upload-final") {
+        Some("1") => Some(true),
+        Some("0") => Some(false),
+        Some(_) => return json_error_response(StatusCode::BAD_REQUEST, "invalid-upload-final"),
         None => None,
     };
     if upload_id.is_none() && (upload_offset.is_some() || upload_final.is_some()) {
         return json_error_response(StatusCode::BAD_REQUEST, "missing-upload-id");
     }
 
-    let bytes = match axum::body::to_bytes(request.into_body(), MAX_CLIPBOARD_IMAGE_CHUNK_BYTES).await
-    {
-        Ok(value) => value,
-        Err(_) => return json_error_response(StatusCode::PAYLOAD_TOO_LARGE, "chunk-too-large"),
-    };
+    if request.body.len() > MAX_CLIPBOARD_IMAGE_CHUNK_BYTES {
+        return json_error_response(StatusCode::PAYLOAD_TOO_LARGE, "chunk-too-large");
+    }
+    let bytes = request.body;
     let now = unix_ms();
     let owner_scope = format!("{}:{}", context.session_id().as_str(), pane_id);
 
-    let outcome = tokio::task::spawn_blocking(move || match upload_id {
+    let outcome = spawn_blocking(move || match upload_id {
         Some(id) => store.append_chunk(
             owner_scope.as_str(),
             id.as_str(),
@@ -3248,12 +3798,14 @@ async fn terminal_clipboard_image(
             bytes.as_ref(),
             now,
         ),
-        None => store.save_single(bytes.as_ref(), now).map(ChunkOutcome::Complete),
+        None => store
+            .save_single(bytes.as_ref(), now)
+            .map(ChunkOutcome::Complete),
     })
     .await;
 
     match outcome {
-        Ok(Ok(ChunkOutcome::Pending { received })) => json_response(
+        Ok(ChunkOutcome::Pending { received }) => json_response(
             StatusCode::OK,
             &serde_json::json!({
                 "schema": "termdeck.clipboard-image.v1",
@@ -3261,7 +3813,7 @@ async fn terminal_clipboard_image(
                 "received": received,
             }),
         ),
-        Ok(Ok(ChunkOutcome::Complete(saved))) => json_response(
+        Ok(ChunkOutcome::Complete(saved)) => json_response(
             StatusCode::OK,
             &serde_json::json!({
                 "schema": "termdeck.clipboard-image.v1",
@@ -3271,28 +3823,28 @@ async fn terminal_clipboard_image(
                 "media_type": saved.media_type,
             }),
         ),
-        Ok(Err(ClipboardImageError::Empty)) => {
+        Err(ClipboardImageError::Empty) => {
             json_error_response(StatusCode::BAD_REQUEST, "empty-image")
         }
-        Ok(Err(ClipboardImageError::UnsupportedFormat)) => {
+        Err(ClipboardImageError::UnsupportedFormat) => {
             json_error_response(StatusCode::BAD_REQUEST, "unsupported-image-format")
         }
-        Ok(Err(ClipboardImageError::TooLarge)) => {
+        Err(ClipboardImageError::TooLarge) => {
             json_error_response(StatusCode::PAYLOAD_TOO_LARGE, "image-too-large")
         }
-        Ok(Err(ClipboardImageError::InvalidUploadId)) => {
+        Err(ClipboardImageError::InvalidUploadId) => {
             json_error_response(StatusCode::BAD_REQUEST, "invalid-upload-id")
         }
-        Ok(Err(ClipboardImageError::OffsetMismatch { .. })) => {
+        Err(ClipboardImageError::OffsetMismatch { .. }) => {
             json_error_response(StatusCode::CONFLICT, "upload-offset-mismatch")
         }
-        Ok(Err(ClipboardImageError::UploadNotFound)) => {
+        Err(ClipboardImageError::UploadNotFound) => {
             json_error_response(StatusCode::NOT_FOUND, "upload-not-found")
         }
-        Ok(Err(ClipboardImageError::TooManyUploads)) => {
+        Err(ClipboardImageError::TooManyUploads) => {
             json_error_response(StatusCode::TOO_MANY_REQUESTS, "too-many-uploads")
         }
-        Ok(Err(ClipboardImageError::Io(_))) | Err(_) => {
+        Err(ClipboardImageError::Io(_)) => {
             json_error_response(StatusCode::INTERNAL_SERVER_ERROR, "clipboard-image-failed")
         }
     }
@@ -3303,9 +3855,7 @@ fn terminal_error_response(error: TerminalError) -> Response {
         TerminalError::Busy => {
             let mut response =
                 json_error_response(StatusCode::SERVICE_UNAVAILABLE, "terminal-capacity-reached");
-            response
-                .headers_mut()
-                .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+            response.set_header("retry-after", "1");
             response
         }
         TerminalError::Control(termdeck_web_core::ControlError::PaneAlreadyControlled {
@@ -3348,7 +3898,7 @@ async fn healthz() -> Response {
     )
 }
 
-async fn readyz(State(state): State<AppState>) -> Response {
+async fn readyz(state: AppState) -> Response {
     let (label, status) = state.cache.readiness(unix_ms());
     let body = format!(
         "{{\"ok\":{},\"state\":\"{label}\"}}\n",
@@ -3357,8 +3907,9 @@ async fn readyz(State(state): State<AppState>) -> Response {
     text_response(status, "application/json; charset=utf-8", Bytes::from(body))
 }
 
-async fn not_found(Extension(base_path): Extension<RequestBasePath>, method: Method) -> Response {
-    if method != Method::GET && method != Method::HEAD {
+async fn not_found(request: Request) -> Response {
+    let base_path = request_base_path(&request);
+    if !request.method.eq_ignore_ascii_case("GET") && !request.method.eq_ignore_ascii_case("HEAD") {
         return text_response(
             StatusCode::METHOD_NOT_ALLOWED,
             "text/plain; charset=utf-8",
@@ -3514,9 +4065,7 @@ fn password_page_response(
 
 fn password_capacity_response() -> Response {
     let mut response = json_error_response(StatusCode::SERVICE_UNAVAILABLE, "password-busy");
-    response
-        .headers_mut()
-        .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+    response.set_header("retry-after", "1");
     response
 }
 
@@ -3533,9 +4082,7 @@ fn password_error_response(
             base_path,
         );
         let seconds = retry_after_ms.div_ceil(1_000).max(1);
-        if let Ok(value) = HeaderValue::from_str(seconds.to_string().as_str()) {
-            response.headers_mut().insert(header::RETRY_AFTER, value);
-        }
+        response.set_header("retry-after", seconds.to_string());
         return response;
     }
     match error {
@@ -3607,12 +4154,10 @@ struct MutationResultDto {
 }
 
 fn form_content_type(headers: &HeaderMap) -> bool {
-    single_header(headers, header::CONTENT_TYPE.as_str()).is_some_and(|value| {
-        value.to_str().is_ok_and(|value| {
-            value.split(';').next().is_some_and(|kind| {
-                kind.trim()
-                    .eq_ignore_ascii_case("application/x-www-form-urlencoded")
-            })
+    single_header(headers, "content-type").is_some_and(|value| {
+        value.split(';').next().is_some_and(|kind| {
+            kind.trim()
+                .eq_ignore_ascii_case("application/x-www-form-urlencoded")
         })
     })
 }
@@ -3677,14 +4222,10 @@ fn hex_value(byte: u8) -> Option<u8> {
 }
 
 fn unsafe_request_metadata_allowed(headers: &HeaderMap, secure: bool) -> bool {
-    let Some(host) =
-        single_header(headers, header::HOST.as_str()).and_then(|value| value.to_str().ok())
-    else {
+    let Some(host) = single_header(headers, "host") else {
         return false;
     };
-    let Some(origin) =
-        single_header(headers, header::ORIGIN.as_str()).and_then(|value| value.to_str().ok())
-    else {
+    let Some(origin) = single_header(headers, "origin") else {
         return false;
     };
     let expected_prefix = if secure { "https://" } else { "http://" };
@@ -3694,8 +4235,8 @@ fn unsafe_request_metadata_allowed(headers: &HeaderMap, secure: bool) -> bool {
     if origin_authority.contains('/') || !origin_authority.eq_ignore_ascii_case(host) {
         return false;
     }
-    let fetch_site = single_header(headers, "sec-fetch-site").and_then(|value| value.to_str().ok());
-    let fetch_mode = single_header(headers, "sec-fetch-mode").and_then(|value| value.to_str().ok());
+    let fetch_site = single_header(headers, "sec-fetch-site");
+    let fetch_mode = single_header(headers, "sec-fetch-mode");
     fetch_site == Some("same-origin")
         && matches!(fetch_mode, Some("navigate" | "cors" | "same-origin"))
 }
@@ -3704,9 +4245,7 @@ fn pairing_error_response(error: HttpAuthError, base_path: RequestBasePath) -> R
     if let Some(retry_after_ms) = error.retry_after_ms() {
         let mut response = json_error_response(StatusCode::TOO_MANY_REQUESTS, "rate-limited");
         let seconds = retry_after_ms.div_ceil(1_000).max(1);
-        if let Ok(value) = HeaderValue::from_str(seconds.to_string().as_str()) {
-            response.headers_mut().insert(header::RETRY_AFTER, value);
-        }
+        response.set_header("retry-after", seconds.to_string());
         return response;
     }
     match error {
@@ -3737,9 +4276,7 @@ fn authentication_error_response(error: HttpAuthError, path: &str) -> Response {
     if let Some(retry_after_ms) = error.retry_after_ms() {
         let mut response = json_error_response(StatusCode::TOO_MANY_REQUESTS, "rate-limited");
         let seconds = retry_after_ms.div_ceil(1_000).max(1);
-        if let Ok(value) = HeaderValue::from_str(seconds.to_string().as_str()) {
-            response.headers_mut().insert(header::RETRY_AFTER, value);
-        }
+        response.set_header("retry-after", seconds.to_string());
         return response;
     }
     match error {
@@ -3765,10 +4302,7 @@ fn authentication_error_response(error: HttpAuthError, path: &str) -> Response {
 fn unauthorized_response(path: &str) -> Response {
     if path.starts_with("/_termdeck/api/") {
         let mut response = json_error_response(StatusCode::UNAUTHORIZED, "authentication-required");
-        response.headers_mut().insert(
-            header::WWW_AUTHENTICATE,
-            HeaderValue::from_static("TermDeckSession"),
-        );
+        response.set_header("www-authenticate", "TermDeckSession");
         response
     } else {
         redirect_response(LOGIN_PATH)
@@ -3829,9 +4363,7 @@ fn redirect_response(location: &'static str) -> Response {
         "text/plain; charset=utf-8",
         Bytes::new(),
     );
-    response
-        .headers_mut()
-        .insert(header::LOCATION, HeaderValue::from_static(location));
+    response.set_header("location", location);
     response
 }
 
@@ -3850,8 +4382,8 @@ fn json_response(status: StatusCode, value: &impl Serialize) -> Response {
     }
 }
 
-fn single_header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a HeaderValue> {
-    let mut values = headers.get_all(name).iter();
+fn single_header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    let mut values = headers.get_all(name);
     let first = values.next()?;
     if values.next().is_some() {
         return None;
@@ -3860,26 +4392,20 @@ fn single_header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a HeaderVal
 }
 
 fn host_is_allowed(headers: &HeaderMap) -> bool {
-    let Some(host) =
-        single_header(headers, header::HOST.as_str()).and_then(|value| value.to_str().ok())
-    else {
+    let Some(host) = single_header(headers, "host") else {
         return false;
     };
     loopback_authority(host)
 }
 
 fn origin_matches_host_when_present(headers: &HeaderMap) -> bool {
-    let Some(origin_header) = headers.get(header::ORIGIN) else {
+    if !headers.contains_key("origin") {
         return true;
-    };
-    let Some(origin) =
-        single_header(headers, header::ORIGIN.as_str()).and_then(|value| value.to_str().ok())
-    else {
+    }
+    let Some(origin) = single_header(headers, "origin") else {
         return false;
     };
-    let Some(host) =
-        single_header(headers, header::HOST.as_str()).and_then(|value| value.to_str().ok())
-    else {
+    let Some(host) = single_header(headers, "host") else {
         return false;
     };
     let Some(authority) = origin
@@ -3888,7 +4414,6 @@ fn origin_matches_host_when_present(headers: &HeaderMap) -> bool {
     else {
         return false;
     };
-    let _present = origin_header;
     !authority.contains('/')
         && authority.eq_ignore_ascii_case(host)
         && loopback_authority(authority)
@@ -3946,7 +4471,7 @@ impl MissingStatus for Response {
                 ..
             } => {
                 if !publication.windows.contains_key(slug) {
-                    *self.status_mut() = StatusCode::NOT_FOUND;
+                    self.status = StatusCode::NOT_FOUND;
                 }
             }
             CacheAvailability::Expired | CacheAvailability::Unavailable => {}
@@ -3958,20 +4483,31 @@ impl MissingStatus for Response {
 fn snapshot_json_response(
     headers: &HeaderMap,
     cache: &SnapshotCache,
-    select: impl FnOnce(&RenderedSnapshot) -> Option<(Bytes, &HeaderValue, &str)>,
+    select: impl FnOnce(&RenderedSnapshot) -> Option<(Bytes, Option<Bytes>, &str)>,
     missing_body: &'static [u8],
 ) -> Response {
+    let accepts_gzip = headers.get("accept-encoding").is_some_and(|accept| {
+        negotiate_encoding(Some(accept), &[ContentEncoding::Gzip]) == Some(ContentEncoding::Gzip)
+    });
     match cache.availability(unix_ms()) {
         CacheAvailability::Ready(publication) => match select(&publication) {
-            Some((body, etag, etag_str)) => {
+            Some((body, body_gzip, etag_str)) => {
                 if header_matches_etag(headers, etag_str) {
-                    let mut response = StatusCode::NOT_MODIFIED.into_response();
-                    response.headers_mut().insert(header::ETAG, etag.clone());
+                    let mut response = Response::empty(StatusCode::NOT_MODIFIED);
+                    response.set_header("etag", etag_str);
+                    response.set_header("vary", "Accept-Encoding");
                     return response;
                 }
-                let mut response =
-                    text_response(StatusCode::OK, "application/json; charset=utf-8", body);
-                response.headers_mut().insert(header::ETAG, etag.clone());
+                let mut response = if accepts_gzip && let Some(gzip) = body_gzip {
+                    let mut resp =
+                        text_response(StatusCode::OK, "application/json; charset=utf-8", gzip);
+                    resp.set_header("content-encoding", "gzip");
+                    resp
+                } else {
+                    text_response(StatusCode::OK, "application/json; charset=utf-8", body)
+                };
+                response.set_header("etag", etag_str);
+                response.set_header("vary", "Accept-Encoding");
                 response
             }
             None => text_response(
@@ -3981,19 +4517,27 @@ fn snapshot_json_response(
             ),
         },
         CacheAvailability::Degraded { snapshot, error } => {
-            let body = select(&snapshot)
-                .map_or_else(|| Bytes::from_static(missing_body), |(body, _, _)| body);
-            let mut response =
-                text_response(StatusCode::OK, "application/json; charset=utf-8", body);
-            response.headers_mut().insert(
-                HeaderName::from_static("x-termdeck-stale"),
-                HeaderValue::from_static("1"),
-            );
+            let selected = select(&snapshot);
+            let mut response = match selected {
+                Some((_, Some(gzip), _)) if accepts_gzip => {
+                    let mut resp =
+                        text_response(StatusCode::OK, "application/json; charset=utf-8", gzip);
+                    resp.set_header("content-encoding", "gzip");
+                    resp
+                }
+                Some((body, _, _)) => {
+                    text_response(StatusCode::OK, "application/json; charset=utf-8", body)
+                }
+                None => text_response(
+                    StatusCode::OK,
+                    "application/json; charset=utf-8",
+                    Bytes::from_static(missing_body),
+                ),
+            };
+            response.set_header("vary", "Accept-Encoding");
+            response.set_header("x-termdeck-stale", "1");
             let _error_detail = error;
-            response.headers_mut().insert(
-                HeaderName::from_static("warning"),
-                HeaderValue::from_static("199 termdeck \"snapshot refresh failed\""),
-            );
+            response.set_header("warning", "199 termdeck \"snapshot refresh failed\"");
             response
         }
         CacheAvailability::Expired => text_response(
@@ -4021,15 +4565,9 @@ fn publication_response(
         CacheAvailability::Degraded { snapshot, error } => {
             let (content_type, body) = select(&snapshot);
             let mut response = text_response(StatusCode::OK, content_type, body);
-            response.headers_mut().insert(
-                HeaderName::from_static("x-termdeck-stale"),
-                HeaderValue::from_static("1"),
-            );
+            response.set_header("x-termdeck-stale", "1");
             let _error_detail = error;
-            response.headers_mut().insert(
-                HeaderName::from_static("warning"),
-                HeaderValue::from_static("199 termdeck \"snapshot refresh failed\""),
-            );
+            response.set_header("warning", "199 termdeck \"snapshot refresh failed\"");
             response
         }
         CacheAvailability::Expired => text_response(
@@ -4046,13 +4584,8 @@ fn publication_response(
 }
 
 fn text_response(status: StatusCode, content_type: &'static str, body: Bytes) -> Response {
-    let mut response = Body::from(body).into_response();
-    *response.status_mut() = status;
-    let value = match HeaderValue::from_str(content_type) {
-        Ok(value) => value,
-        Err(_) => HeaderValue::from_static("application/octet-stream"),
-    };
-    response.headers_mut().insert(header::CONTENT_TYPE, value);
+    let mut response = Response::new(status, body);
+    response.set_header("content-type", content_type);
     response
 }
 
@@ -4394,6 +4927,7 @@ async fn load_tmux_inventory(
     executable: &Path,
     command_timeout: Duration,
 ) -> Result<TmuxInventory, ServerError> {
+    let cx = current_cx();
     let mut command = tmux_runtime::command(executable).await?;
     command
         .arg("list-panes")
@@ -4401,9 +4935,10 @@ async fn load_tmux_inventory(
         .arg("-F")
         .arg("#{session_name}\t#{pane_id}\t#{pane_dead}\t#{window_active}\t#{pane_active}\t#{pane_current_path}")
         .kill_on_drop(true);
-    let output = timeout(command_timeout, command.output())
+    let output = timeout(wall_now(), command_timeout, command.output_async(&cx))
         .await
-        .map_err(|_| ServerError::TmuxTimeout)??;
+        .map_err(|_| ServerError::TmuxTimeout)?
+        .map_err(|error| ServerError::Io(std::io::Error::other(error.to_string())))?;
     if !output.status.success() {
         let detail = String::from_utf8_lossy(&output.stderr);
         return Err(ServerError::TmuxFailed(
@@ -4482,9 +5017,29 @@ fn parse_tmux_bool(value: &str, line: &str) -> Result<bool, ServerError> {
     }
 }
 
-async fn shutdown_signal() {
-    if let Err(error) = tokio::signal::ctrl_c().await {
-        eprintln!("t1000 web shutdown signal failed: {error}");
+async fn wait_for_shutdown_signal() {
+    let sigint_stream = asupersync::signal::sigint();
+    let sigterm_stream = asupersync::signal::sigterm();
+    match (sigint_stream, sigterm_stream) {
+        (Ok(mut int_sig), Ok(mut term_sig)) => {
+            let mut int_fut = pin!(int_sig.recv());
+            let mut term_fut = pin!(term_sig.recv());
+            std::future::poll_fn(|cx| {
+                if int_fut.as_mut().poll(cx).is_ready() || term_fut.as_mut().poll(cx).is_ready() {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            })
+            .await;
+        }
+        (Ok(mut sig), Err(_)) | (Err(_), Ok(mut sig)) => {
+            let _ = sig.recv().await;
+        }
+        (Err(error), Err(_)) => {
+            eprintln!("t1000 web shutdown signal failed: {error}");
+            std::future::pending::<()>().await;
+        }
     }
 }
 
@@ -4538,8 +5093,11 @@ mod recovery_context_tests {
     struct Fixture(PathBuf);
     impl Fixture {
         fn new() -> Self {
-            let path = std::env::temp_dir().join(format!("termdeck-recovery-context-{}-{}",
-                std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+            let path = std::env::temp_dir().join(format!(
+                "termdeck-recovery-context-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
             fs::create_dir(&path).unwrap_or_else(|error| panic!("fixture creation: {error}"));
             fs::set_permissions(&path, fs::Permissions::from_mode(0o700))
                 .unwrap_or_else(|error| panic!("fixture permissions: {error}"));
@@ -4554,15 +5112,22 @@ mod recovery_context_tests {
             path
         }
         fn capture(&self, helper: PathBuf) -> RecoveryContextRefresh {
-            RecoveryContextRefresh { executable: helper, database: self.0.join("sessions.sqlite3"),
-                cursor: Arc::new(AtomicUsize::new(0)), command_timeout: Duration::from_secs(1) }
+            RecoveryContextRefresh {
+                executable: helper,
+                database: self.0.join("sessions.sqlite3"),
+                cursor: Arc::new(AtomicUsize::new(0)),
+                command_timeout: Duration::from_secs(1),
+            }
         }
     }
     impl Drop for Fixture {
-        fn drop(&mut self) { let _removed = fs::remove_dir_all(&self.0); }
+        fn drop(&mut self) {
+            let _removed = fs::remove_dir_all(&self.0);
+        }
     }
     fn run<F: std::future::Future<Output = ()>>(future: F) {
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()
+        let runtime = RuntimeBuilder::current_thread()
+            .build()
             .unwrap_or_else(|error| panic!("fixture runtime: {error}"));
         runtime.block_on(future);
     }
@@ -4570,28 +5135,67 @@ mod recovery_context_tests {
 
     #[test]
     fn recovery_context_absent_or_partial_activation_has_no_capture_hook() {
-        let config = match ServerConfig::parse_with_home(Vec::<OsString>::new(), PathBuf::from("/owned-fixture")) {
+        let config = match ServerConfig::parse_with_home(
+            Vec::<OsString>::new(),
+            PathBuf::from("/owned-fixture"),
+        ) {
             Ok(ConfigAction::Run(config)) => config,
             _ => panic!("fixture configuration did not return a server"),
         };
         assert!(RecoveryContextRefresh::configured(&config, None, None).is_none());
-        assert!(RecoveryContextRefresh::configured(&config, Some("/owned/manifest".into()), None).is_none());
-        assert!(RecoveryContextRefresh::configured(&config, Some("relative".into()), Some("a".repeat(64).into())).is_none());
-        assert!(RecoveryContextRefresh::configured(&config, Some("/owned/manifest".into()), Some("a".repeat(64).into())).is_some());
+        assert!(
+            RecoveryContextRefresh::configured(&config, Some("/owned/manifest".into()), None)
+                .is_none()
+        );
+        assert!(
+            RecoveryContextRefresh::configured(
+                &config,
+                Some("relative".into()),
+                Some("a".repeat(64).into())
+            )
+            .is_none()
+        );
+        assert!(
+            RecoveryContextRefresh::configured(
+                &config,
+                Some("/owned/manifest".into()),
+                Some("a".repeat(64).into())
+            )
+            .is_some()
+        );
     }
 
     #[test]
     fn recovery_context_runs_bounded_shared_cli_and_retains_cursor() {
         let fixture = Fixture::new();
         let record = fixture.0.join("argv.json");
-        let helper = fixture.helper(&format!("import json,sys\nfrom pathlib import Path\nPath({:?}).write_text(json.dumps(sys.argv[1:]))\n{RESPONSE}", record.to_string_lossy()));
+        let helper = fixture.helper(&format!(
+            "import json,sys\nfrom pathlib import Path\nPath({:?}).write_text(json.dumps(sys.argv[1:]))\n{RESPONSE}",
+            record.to_string_lossy()
+        ));
         let capture = fixture.capture(helper);
-        run(async { assert!(capture.observe().await.is_ok()); });
-        let arguments: Vec<String> = serde_json::from_slice(&fs::read(record)
-            .unwrap_or_else(|error| panic!("fixture argv read: {error}")))
-            .unwrap_or_else(|error| panic!("fixture argv parse: {error}"));
-        assert_eq!(arguments, vec!["observe-recovery-context", "--db", capture.database.to_str()
-            .unwrap_or_else(|| panic!("fixture path utf8")), "--cursor", "0", "--limit", "1"]);
+        run(async {
+            assert!(capture.observe().await.is_ok());
+        });
+        let arguments: Vec<String> = serde_json::from_slice(
+            &fs::read(record).unwrap_or_else(|error| panic!("fixture argv read: {error}")),
+        )
+        .unwrap_or_else(|error| panic!("fixture argv parse: {error}"));
+        assert_eq!(
+            arguments,
+            vec![
+                "observe-recovery-context",
+                "--db",
+                capture
+                    .database
+                    .to_str()
+                    .unwrap_or_else(|| panic!("fixture path utf8")),
+                "--cursor",
+                "0",
+                "--limit",
+                "1"
+            ]
+        );
         assert_eq!(capture.cursor.load(Ordering::Relaxed), 7);
     }
 
@@ -4600,12 +5204,19 @@ mod recovery_context_tests {
         let fixture = Fixture::new();
         let pid_path = fixture.0.join("pid");
         for body in ["import time; time.sleep(5)", "print('x'*5000)"] {
-            let helper = fixture.helper(&format!("import os\nfrom pathlib import Path\nPath({:?}).write_text(str(os.getpid()))\n{body}", pid_path.to_string_lossy()));
+            let _ = fs::remove_file(&pid_path);
+            let helper = fixture.helper(&format!(
+                "import os\nwith open({:?}, 'w') as f:\n    f.write(str(os.getpid()))\n{body}",
+                pid_path.to_string_lossy()
+            ));
             let mut capture = fixture.capture(helper);
-            capture.command_timeout = Duration::from_millis(100);
-            run(async { assert!(capture.observe().await.is_err()); });
+            capture.command_timeout = Duration::from_millis(500);
+            run(async {
+                assert!(capture.observe().await.is_err());
+            });
             assert_eq!(capture.cursor.load(Ordering::Relaxed), 0);
-            let pid = fs::read_to_string(&pid_path).unwrap_or_else(|error| panic!("fixture pid: {error}"));
+            let pid = fs::read_to_string(&pid_path)
+                .unwrap_or_else(|error| panic!("fixture pid: {error}"));
             assert!(!Path::new("/proc").join(pid).exists());
         }
     }
@@ -4613,15 +5224,28 @@ mod recovery_context_tests {
     #[test]
     fn recovery_context_refresh_tick_never_overlaps_observers() {
         let fixture = Fixture::new();
-        let helper = fixture.helper(&format!("import time\ntime.sleep(0.1)\n{RESPONSE}"));
+        let calls = fixture.0.join("calls");
+        let helper = fixture.helper(&format!(
+            "import time\nwith open({:?}, 'a') as f:\n    f.write('1\\n')\ntime.sleep(0.1)\n{RESPONSE}",
+            calls.to_string_lossy()
+        ));
         let capture = fixture.capture(helper);
-        run(async {
-            let mut jobs = JoinSet::new();
-            capture.refresh_tick(&mut jobs);
-            capture.refresh_tick(&mut jobs);
-            assert_eq!(jobs.len(), 1);
-            while jobs.join_next().await.is_some() {}
+        let runtime = RuntimeBuilder::current_thread()
+            .build()
+            .unwrap_or_else(|error| panic!("fixture runtime: {error}"));
+        let handle = runtime.handle();
+        runtime.block_on(async {
+            let mut job: Option<JoinHandle<()>> = None;
+            capture.refresh_tick(&mut job, &handle);
+            capture.refresh_tick(&mut job, &handle);
+            assert!(job.is_some());
+            if let Some(running) = job {
+                running.await;
+            }
             assert_eq!(capture.cursor.load(Ordering::Relaxed), 7);
+            let call_log = fs::read_to_string(&calls)
+                .unwrap_or_else(|error| panic!("fixture calls read: {error}"));
+            assert_eq!(call_log.lines().count(), 1);
         });
     }
 
@@ -4629,45 +5253,77 @@ mod recovery_context_tests {
     fn recovery_context_existing_periodic_mirror_loop_triggers_observation() {
         let fixture = Fixture::new();
         let marker = fixture.0.join("captured");
-        let helper = fixture.helper(&format!("from pathlib import Path\nPath({:?}).write_text('observed')\n{RESPONSE}", marker.to_string_lossy()));
+        let helper = fixture.helper(&format!(
+            "from pathlib import Path\nPath({:?}).write_text('observed')\n{RESPONSE}",
+            marker.to_string_lossy()
+        ));
         let capture = fixture.capture(helper);
-        fs::write(&capture.database, b"").unwrap_or_else(|error| panic!("fixture database: {error}"));
-        let mirror = ReadOnlyStateMirror::new(&capture.database,
+        fs::write(&capture.database, b"")
+            .unwrap_or_else(|error| panic!("fixture database: {error}"));
+        let mirror = ReadOnlyStateMirror::new(
+            &capture.database,
             HostId::new("fixture").unwrap_or_else(|error| panic!("fixture host: {error}")),
-            OwnerId::new("fixture").unwrap_or_else(|error| panic!("fixture owner: {error}")))
-            .unwrap_or_else(|error| panic!("fixture mirror: {error}"));
-        let engine = RefreshEngine { mirror: Arc::new(Mutex::new(mirror)),
-            cache: SnapshotCache::new(Duration::from_secs(1)).unwrap_or_else(|error| panic!("fixture cache: {error}")),
-            tmux_executable: PathBuf::from("/absent-fixture-tmux"), tmux_timeout: Duration::from_millis(10),
+            OwnerId::new("fixture").unwrap_or_else(|error| panic!("fixture owner: {error}")),
+        )
+        .unwrap_or_else(|error| panic!("fixture mirror: {error}"));
+        let engine = RefreshEngine {
+            mirror: Arc::new(Mutex::new(mirror)),
+            cache: SnapshotCache::new(Duration::from_secs(1))
+                .unwrap_or_else(|error| panic!("fixture cache: {error}")),
+            tmux_executable: PathBuf::from("/absent-fixture-tmux"),
+            tmux_timeout: Duration::from_millis(10),
             recovery_context: Some(capture),
-            refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
+            refresh_lock: Arc::new(Semaphore::new(1)),
             activity: RefreshActivity::default(),
         };
-        run(async {
-            let job = tokio::spawn(engine.run_periodic(Duration::from_millis(20)));
-            assert!(timeout(Duration::from_secs(1), async {
-                while !marker.exists() { tokio::time::sleep(Duration::from_millis(10)).await; }
-            }).await.is_ok());
-            job.abort();
-            let _joined = job.await;
+        let runtime = RuntimeBuilder::current_thread()
+            .build()
+            .unwrap_or_else(|error| panic!("fixture runtime: {error}"));
+        let handle = runtime.handle();
+        runtime.block_on(async {
+            let stop = Arc::new(ShutdownFlag::new());
+            let job = handle.spawn(engine.run_periodic(
+                Duration::from_millis(20),
+                handle.clone(),
+                Arc::clone(&stop),
+            ));
+            assert!(
+                timeout(wall_now(), Duration::from_secs(1), async {
+                    while !marker.exists() {
+                        sleep(wall_now(), Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .is_ok()
+            );
+            stop.trigger();
+            assert!(
+                timeout(wall_now(), Duration::from_secs(1), job)
+                    .await
+                    .is_ok()
+            );
         });
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::auth_http::HeaderMap;
     use super::{
         APP_CSS, APP_JS, AppState, CLIENT_FILES_JS, CLIENT_FILES_PATH, CODEX_PALETTE_JS,
         CODEX_PALETTE_PATH, CONTENT_SECURITY_POLICY, CacheAvailability, ConfigAction,
         EXTERNAL_BASE_PATH, FORWARDED_HOST_HEADER, FORWARDED_PREFIX_HEADER, FORWARDED_PROTO_HEADER,
         FRONTEND_CSS_PATH, FRONTEND_JS_PATH, MAX_FRONTEND_ASSET_BYTES, MAX_PASSWORD_OPERATIONS,
-        RefreshActivity, RenderedSnapshot, ServerConfig, ServerError, SnapshotCache,
-        TERMINAL_COPY_JS, TERMINAL_COPY_PATH, TERMINAL_JS_PATH, TERMINAL_SCROLL_JS,
-        TERMINAL_SCROLL_PATH, TERMINAL_SESSION_JS, TERMINAL_SESSION_PATH, WINDOW_HOME_JS,
-        WINDOW_HOME_PATH, WORKSPACE_UI_JS, WORKSPACE_UI_PATH, app_js_asset, build_router, unix_ms,
+        MISDIRECTED_REQUEST, RefreshActivity, RenderedSnapshot, ServerConfig, ServerError,
+        SnapshotCache, TERMINAL_COPY_JS, TERMINAL_COPY_PATH, TERMINAL_JS, TERMINAL_JS_PATH,
+        TERMINAL_SCROLL_JS, TERMINAL_SCROLL_PATH, TERMINAL_SESSION_JS, TERMINAL_SESSION_PATH,
+        WINDOW_HOME_JS, WINDOW_HOME_PATH, WORKSPACE_UI_JS, WORKSPACE_UI_PATH, app_js_asset,
+        build_router, should_enable_websocket_deflate, supports_permessage_deflate, unix_ms,
     };
-    use axum::body::{Body, to_bytes};
-    use axum::http::{HeaderValue, Method, Request, StatusCode, header};
+    use asupersync::runtime::{Runtime, RuntimeBuilder};
+    use asupersync::sync::Semaphore;
+    use asupersync::web::extract::Request;
+    use asupersync::web::{Response, Router, StatusCode};
     use std::ffi::OsString;
     use std::path::PathBuf;
     use std::sync::Arc;
@@ -4676,13 +5332,9 @@ mod tests {
         HostId, HostSnapshot, OwnerId, PaneId, PaneSnapshot, PaneStatus, SessionId, WindowId,
         WindowRoute, WindowSnapshot,
     };
-    use tokio::runtime::{Builder, Runtime};
-    use tokio::sync::Semaphore;
-    use tokio::task::JoinSet;
-    use tower::ServiceExt;
 
     fn runtime() -> Runtime {
-        match Builder::new_current_thread().enable_all().build() {
+        match RuntimeBuilder::current_thread().build() {
             Ok(value) => value,
             Err(error) => panic!("could not create test runtime: {error}"),
         }
@@ -4755,43 +5407,36 @@ mod tests {
             tab_actions: None,
             refresh: None,
             activity: RefreshActivity::default(),
+            runtime: None,
         }
     }
 
-    fn request(method: Method, uri: &str, host: &str) -> Request<Body> {
-        match Request::builder()
-            .method(method)
-            .uri(uri)
-            .header(header::HOST, host)
-            .body(Body::empty())
-        {
-            Ok(value) => value,
-            Err(error) => panic!("could not build test request: {error}"),
-        }
-    }
-
-    fn prefixed_request(method: Method, uri: &str) -> Request<Body> {
-        let mut request = request(method, uri, "127.0.0.1:7391");
-        request.headers_mut().insert(
-            FORWARDED_PREFIX_HEADER,
-            HeaderValue::from_static(EXTERNAL_BASE_PATH),
-        );
-        request
-            .headers_mut()
-            .insert(FORWARDED_PROTO_HEADER, HeaderValue::from_static("https"));
-        request.headers_mut().insert(
-            FORWARDED_HOST_HEADER,
-            HeaderValue::from_static("maxchat.semiotech.org"),
-        );
-        request
-    }
-
-    async fn body_text(response: axum::response::Response) -> String {
-        let bytes = match to_bytes(response.into_body(), 2 * 1024 * 1024).await {
-            Ok(value) => value,
-            Err(error) => panic!("could not read response body: {error}"),
+    fn request(method: &str, uri: &str, host: &str) -> Request {
+        let (path, query) = match uri.split_once('?') {
+            Some((p, q)) => (p, Some(q)),
+            None => (uri, None),
         };
-        match String::from_utf8(bytes.to_vec()) {
+        let mut req = Request::new(method, path).with_header("host", host);
+        if let Some(q) = query {
+            req = req.with_query(q);
+        }
+        req
+    }
+
+    fn prefixed_request(method: &str, uri: &str) -> Request {
+        request(method, uri, "127.0.0.1:7391")
+            .with_header(FORWARDED_PREFIX_HEADER, EXTERNAL_BASE_PATH)
+            .with_header(FORWARDED_PROTO_HEADER, "https")
+            .with_header(FORWARDED_HOST_HEADER, "maxchat.semiotech.org")
+    }
+
+    async fn call(router: &Router, req: Request) -> Response {
+        let cx = super::current_cx();
+        router.handle_with_cx(&cx, req).await
+    }
+
+    fn body_text(response: Response) -> String {
+        match String::from_utf8(response.body.to_vec()) {
             Ok(value) => value,
             Err(error) => panic!("response was not UTF-8: {error}"),
         }
@@ -4801,58 +5446,31 @@ mod tests {
     fn homepage_and_direct_window_route_render_escaped_state() {
         runtime().block_on(async {
             let router = build_router(state(30_000, unix_ms()));
-            let home = match router
-                .clone()
-                .oneshot(request(Method::GET, "/", "127.0.0.1:7391"))
-                .await
-            {
-                Ok(value) => value,
-                Err(error) => match error {},
-            };
-            assert_eq!(home.status(), StatusCode::OK);
+            let home = call(&router, request("GET", "/", "127.0.0.1:7391")).await;
+            assert_eq!(home.status, StatusCode::OK);
             assert_eq!(
-                home.headers()
-                    .get("content-security-policy")
-                    .and_then(|value| value.to_str().ok()),
+                home.header_value("content-security-policy"),
                 Some(CONTENT_SECURITY_POLICY)
             );
+            assert_eq!(home.header_value("x-frame-options"), Some("DENY"));
             assert_eq!(
-                home.headers()
-                    .get("x-frame-options")
-                    .and_then(|value| value.to_str().ok()),
-                Some("DENY")
-            );
-            assert_eq!(
-                home.headers()
-                    .get("cross-origin-opener-policy")
-                    .and_then(|value| value.to_str().ok()),
+                home.header_value("cross-origin-opener-policy"),
                 Some("same-origin")
             );
             assert_eq!(
-                home.headers()
-                    .get("cross-origin-resource-policy")
-                    .and_then(|value| value.to_str().ok()),
+                home.header_value("cross-origin-resource-policy"),
                 Some("same-origin")
             );
+            assert_eq!(home.header_value("referrer-policy"), Some("same-origin"));
             assert_eq!(
-                home.headers()
-                    .get("referrer-policy")
-                    .and_then(|value| value.to_str().ok()),
-                Some("same-origin")
-            );
-            assert_eq!(
-                home.headers()
-                    .get(header::CACHE_CONTROL)
-                    .and_then(|value| value.to_str().ok()),
+                home.header_value("cache-control"),
                 Some("no-store, max-age=0")
             );
             assert_eq!(
-                home.headers()
-                    .get(header::CONTENT_TYPE)
-                    .and_then(|value| value.to_str().ok()),
+                home.header_value("content-type"),
                 Some("text/html; charset=utf-8")
             );
-            let home_text = body_text(home).await;
+            let home_text = body_text(home);
             assert!(home_text.contains("<title>t1000</title>"));
             assert!(home_text.contains("t1000 host"));
             assert!(!home_text.contains("TermDeck"));
@@ -4866,15 +5484,9 @@ mod tests {
             assert!(!home_text.contains("read-only host mirror"));
             assert!(!home_text.contains("<style>"));
 
-            let window = match router
-                .oneshot(request(Method::GET, "/random", "localhost:7391"))
-                .await
-            {
-                Ok(value) => value,
-                Err(error) => match error {},
-            };
-            assert_eq!(window.status(), StatusCode::OK);
-            let window_text = body_text(window).await;
+            let window = call(&router, request("GET", "/random", "localhost:7391")).await;
+            assert_eq!(window.status, StatusCode::OK);
+            let window_text = body_text(window);
             assert!(window_text.contains(" · t1000</title>"));
             assert!(!window_text.contains("TermDeck"));
             assert!(window_text.contains("Shell &lt;unsafe&gt;"));
@@ -4894,80 +5506,205 @@ mod tests {
         runtime().block_on(async {
             let router = build_router(state(30_000, unix_ms()));
             let js_href = app_js_asset().href.as_str();
-            let hit = router
-                .clone()
-                .oneshot(request(Method::GET, js_href, "127.0.0.1"))
-                .await
-                .unwrap_or_else(|error| match error {});
-            assert_eq!(hit.status(), StatusCode::OK);
+            let hit = call(&router, request("GET", js_href, "127.0.0.1")).await;
+            assert_eq!(hit.status, StatusCode::OK);
             assert_eq!(
-                hit.headers()
-                    .get(header::CACHE_CONTROL)
-                    .and_then(|v| v.to_str().ok()),
+                hit.header_value("cache-control"),
                 Some("public, max-age=31536000, immutable")
             );
             let etag = hit
-                .headers()
-                .get(header::ETAG)
-                .and_then(|v| v.to_str().ok())
+                .header_value("etag")
                 .map(str::to_owned)
                 .unwrap_or_default();
             assert!(!etag.is_empty());
 
-            let mut conditional = request(Method::GET, js_href, "127.0.0.1");
-            if let Ok(value) = HeaderValue::from_str(etag.as_str()) {
-                conditional.headers_mut().insert(header::IF_NONE_MATCH, value);
-            }
-            let not_modified = router
-                .clone()
-                .oneshot(conditional)
-                .await
-                .unwrap_or_else(|error| match error {});
-            assert_eq!(not_modified.status(), StatusCode::NOT_MODIFIED);
+            let conditional =
+                request("GET", js_href, "127.0.0.1").with_header("if-none-match", etag.as_str());
+            let not_modified = call(&router, conditional).await;
+            assert_eq!(not_modified.status, StatusCode::NOT_MODIFIED);
             assert_eq!(
-                not_modified
-                    .headers()
-                    .get(header::CACHE_CONTROL)
-                    .and_then(|v| v.to_str().ok()),
+                not_modified.header_value("cache-control"),
                 Some("public, max-age=31536000, immutable")
             );
 
-            let mismatch = router
-                .oneshot(request(
-                    Method::GET,
+            let mismatch = call(
+                &router,
+                request(
+                    "GET",
                     format!("{FRONTEND_JS_PATH}?h=000000000000").as_str(),
                     "127.0.0.1",
-                ))
-                .await
-                .unwrap_or_else(|error| match error {});
-            assert_eq!(mismatch.status(), StatusCode::OK);
+                ),
+            )
+            .await;
+            assert_eq!(mismatch.status, StatusCode::OK);
             assert_eq!(
-                mismatch
-                    .headers()
-                    .get(header::CACHE_CONTROL)
-                    .and_then(|v| v.to_str().ok()),
+                mismatch.header_value("cache-control"),
                 Some("no-store, max-age=0")
             );
         });
     }
 
     #[test]
+    fn static_assets_negotiate_precompressed_brotli_and_gzip_and_preserve_raw_bytes() {
+        runtime().block_on(async {
+            let router = build_router(state(30_000, unix_ms()));
+            let raw = call(&router, request("GET", TERMINAL_JS_PATH, "127.0.0.1")).await;
+            assert_eq!(raw.status, StatusCode::OK);
+            assert!(raw.header_value("content-encoding").is_none());
+            assert_eq!(raw.header_value("vary"), Some("Accept-Encoding"));
+            assert_eq!(raw.body.as_ref(), TERMINAL_JS);
+
+            let br = call(
+                &router,
+                request("GET", TERMINAL_JS_PATH, "127.0.0.1")
+                    .with_header("accept-encoding", "gzip, deflate, br"),
+            )
+            .await;
+            assert_eq!(br.status, StatusCode::OK);
+            assert_eq!(br.header_value("content-encoding"), Some("br"));
+            assert_eq!(br.header_value("vary"), Some("Accept-Encoding"));
+            assert!(br.body.len() < TERMINAL_JS.len() / 2);
+
+            let gz = call(
+                &router,
+                request("GET", TERMINAL_JS_PATH, "127.0.0.1")
+                    .with_header("accept-encoding", "gzip"),
+            )
+            .await;
+            assert_eq!(gz.status, StatusCode::OK);
+            assert_eq!(gz.header_value("content-encoding"), Some("gzip"));
+            assert_eq!(gz.header_value("vary"), Some("Accept-Encoding"));
+            assert!(gz.body.len() < TERMINAL_JS.len() / 2);
+        });
+    }
+
+    #[test]
+    fn snapshot_json_negotiates_precompressed_gzip_when_accepted() {
+        runtime().block_on(async {
+            let window_id = id(WindowId::new("window-big"));
+            let route = WindowRoute::restored(window_id.clone(), "big")
+                .unwrap_or_else(|error| panic!("invalid test route: {error}"));
+            let mut panes = Vec::new();
+            for idx in 0..16 {
+                let pane_name = format!("session-{idx:02}");
+                let pane = PaneSnapshot::new(
+                    id(PaneId::new(&pane_name)),
+                    Some(id(SessionId::new(&pane_name))),
+                    format!("Terminal Tab Number {idx:02} with descriptive title"),
+                    format!("/warp/projects/softwares/termdeck/workspace-{idx:02}"),
+                    PaneStatus::Running,
+                    Some(format!("%{}", idx + 1)),
+                    None,
+                )
+                .unwrap_or_else(|error| panic!("invalid test pane: {error}"));
+                panes.push(pane);
+            }
+            let window = WindowSnapshot::new(window_id, "Big Window", route, panes, None)
+                .unwrap_or_else(|error| panic!("invalid test window: {error}"));
+            let snap = HostSnapshot::new(
+                id(HostId::new("host-test")),
+                id(OwnerId::new("owner-test")),
+                99,
+                unix_ms(),
+                vec![window],
+            )
+            .unwrap_or_else(|error| panic!("invalid test snapshot: {error}"));
+            let cache = SnapshotCache::new(Duration::from_secs(30))
+                .unwrap_or_else(|error| panic!("cache: {error}"));
+            let rendered =
+                RenderedSnapshot::new(snap, None).unwrap_or_else(|error| panic!("render: {error}"));
+            assert!(rendered.full_json.len() >= super::MIN_COMPRESS_JSON_BYTES);
+            assert!(rendered.full_json_gzip.is_some());
+            cache
+                .publish(rendered)
+                .unwrap_or_else(|error| panic!("publish: {error}"));
+            let app_state = AppState {
+                cache,
+                request_slots: Arc::new(Semaphore::new(64)),
+                password_slots: Arc::new(Semaphore::new(MAX_PASSWORD_OPERATIONS)),
+                auth: None,
+                terminal: None,
+                tab_actions: None,
+                refresh: None,
+                activity: RefreshActivity::default(),
+                runtime: None,
+            };
+            let router = build_router(app_state);
+            let raw = call(
+                &router,
+                request("GET", "/_termdeck/api/v1/snapshot", "127.0.0.1"),
+            )
+            .await;
+            assert_eq!(raw.status, StatusCode::OK);
+            assert!(raw.header_value("content-encoding").is_none());
+            assert_eq!(raw.header_value("vary"), Some("Accept-Encoding"));
+
+            let gz = call(
+                &router,
+                request("GET", "/_termdeck/api/v1/snapshot", "127.0.0.1")
+                    .with_header("accept-encoding", "gzip, br"),
+            )
+            .await;
+            assert_eq!(gz.status, StatusCode::OK);
+            assert_eq!(gz.header_value("content-encoding"), Some("gzip"));
+            assert_eq!(gz.header_value("vary"), Some("Accept-Encoding"));
+            assert!(gz.body.len() < raw.body.len());
+        });
+    }
+
+    #[test]
+    fn permessage_deflate_negotiation_accepts_chrome_offer_and_degrades_incompatible_offers() {
+        let mut chrome = HeaderMap::new();
+        chrome.insert(
+            "sec-websocket-extensions",
+            "permessage-deflate; client_max_window_bits",
+        );
+        assert!(supports_permessage_deflate(&chrome));
+
+        let mut no_ctx = HeaderMap::new();
+        no_ctx.insert(
+            "sec-websocket-extensions",
+            "permessage-deflate; server_no_context_takeover; client_no_context_takeover",
+        );
+        assert!(supports_permessage_deflate(&no_ctx));
+
+        let mut incompatible = HeaderMap::new();
+        incompatible.insert(
+            "sec-websocket-extensions",
+            "permessage-deflate; server_max_window_bits=12",
+        );
+        assert!(!supports_permessage_deflate(&incompatible));
+
+        let empty = HeaderMap::new();
+        assert!(!supports_permessage_deflate(&empty));
+
+        // Loopback and private LAN sockets skip deflate CPU; Cloudflare /t1000 and WAN enable it.
+        assert!(!should_enable_websocket_deflate(&chrome));
+        let mut lan = chrome.clone();
+        lan.insert("x-forwarded-for", "192.168.68.42");
+        assert!(!should_enable_websocket_deflate(&lan));
+        let mut cloudflare = chrome.clone();
+        cloudflare.insert("x-forwarded-prefix", "/t1000");
+        assert!(should_enable_websocket_deflate(&cloudflare));
+        let mut wan = chrome;
+        wan.insert("x-forwarded-for", "198.51.100.7");
+        assert!(should_enable_websocket_deflate(&wan));
+        let mut bad_cf = incompatible;
+        bad_cf.insert("x-forwarded-prefix", "/t1000");
+        assert!(!should_enable_websocket_deflate(&bad_cf));
+    }
+
+    #[test]
     fn trusted_forwarded_prefix_is_exact_and_rewrites_all_browser_paths() {
         runtime().block_on(async {
             let router = build_router(state(30_000, unix_ms()));
-            let home = router
-                .clone()
-                .oneshot(prefixed_request(Method::GET, "/"))
-                .await
-                .unwrap_or_else(|error| match error {});
-            assert_eq!(home.status(), StatusCode::OK);
+            let home = call(&router, prefixed_request("GET", "/")).await;
+            assert_eq!(home.status, StatusCode::OK);
             assert_eq!(
-                home.headers()
-                    .get("x-termdeck-base-path")
-                    .and_then(|value| value.to_str().ok()),
+                home.header_value("x-termdeck-base-path"),
                 Some(EXTERNAL_BASE_PATH)
             );
-            let home_text = body_text(home).await;
+            let home_text = body_text(home);
             assert!(home_text.contains(r#"data-termdeck-base="/t1000""#));
             assert!(home_text.contains(r#"href="/t1000/_termdeck/assets/v9/app.css?h="#));
             assert!(home_text.contains(r#"src="/t1000/_termdeck/assets/v9/app.js?h="#));
@@ -4975,58 +5712,33 @@ mod tests {
             assert!(!home_text.contains("__TERMDECK_BASE_PATH__"));
             assert!(!home_text.contains(r#"href="/_termdeck/"#));
 
-            let window = router
-                .clone()
-                .oneshot(prefixed_request(Method::GET, "/random"))
-                .await
-                .unwrap_or_else(|error| match error {});
-            assert_eq!(window.status(), StatusCode::OK);
-            let window_text = body_text(window).await;
+            let window = call(&router, prefixed_request("GET", "/random")).await;
+            assert_eq!(window.status, StatusCode::OK);
+            let window_text = body_text(window);
             assert!(window_text.contains(r#"data-termdeck-base="/t1000""#));
             assert!(window_text.contains(r#"href="/t1000/random/t/session-one""#));
             assert!(window_text.contains(r#"href="/t1000/_termdeck/assets/v9/app.css?h="#));
 
-            let asset = router
-                .clone()
-                .oneshot(prefixed_request(Method::GET, FRONTEND_CSS_PATH))
-                .await
-                .unwrap_or_else(|error| match error {});
-            assert_eq!(asset.status(), StatusCode::OK);
-            assert_eq!(body_text(asset).await.as_bytes(), APP_CSS);
+            let asset = call(&router, prefixed_request("GET", FRONTEND_CSS_PATH)).await;
+            assert_eq!(asset.status, StatusCode::OK);
+            assert_eq!(body_text(asset).as_bytes(), APP_CSS);
 
-            let mut untrusted_host = prefixed_request(Method::GET, "/");
-            untrusted_host.headers_mut().insert(
-                FORWARDED_HOST_HEADER,
-                HeaderValue::from_static("evil.example"),
-            );
-            let untrusted_host = router
-                .clone()
-                .oneshot(untrusted_host)
-                .await
-                .unwrap_or_else(|error| match error {});
-            assert_eq!(untrusted_host.status(), StatusCode::FORBIDDEN);
+            let untrusted_host =
+                prefixed_request("GET", "/").with_header(FORWARDED_HOST_HEADER, "evil.example");
+            let untrusted_host = call(&router, untrusted_host).await;
+            assert_eq!(untrusted_host.status, StatusCode::FORBIDDEN);
 
-            let mut untrusted_proto = prefixed_request(Method::GET, "/");
-            untrusted_proto
-                .headers_mut()
-                .insert(FORWARDED_PROTO_HEADER, HeaderValue::from_static("http"));
-            let untrusted_proto = router
-                .clone()
-                .oneshot(untrusted_proto)
-                .await
-                .unwrap_or_else(|error| match error {});
-            assert_eq!(untrusted_proto.status(), StatusCode::FORBIDDEN);
+            let untrusted_proto =
+                prefixed_request("GET", "/").with_header(FORWARDED_PROTO_HEADER, "http");
+            let untrusted_proto = call(&router, untrusted_proto).await;
+            assert_eq!(untrusted_proto.status, StatusCode::FORBIDDEN);
 
-            let mut duplicate = prefixed_request(Method::GET, "/");
-            duplicate.headers_mut().append(
-                FORWARDED_PREFIX_HEADER,
-                HeaderValue::from_static(EXTERNAL_BASE_PATH),
-            );
-            let duplicate = router
-                .oneshot(duplicate)
-                .await
-                .unwrap_or_else(|error| match error {});
-            assert_eq!(duplicate.status(), StatusCode::BAD_REQUEST);
+            let mut duplicate = prefixed_request("GET", "/");
+            let mut headers = HeaderMap::from_web_request(&duplicate);
+            headers.append(FORWARDED_PREFIX_HEADER, EXTERNAL_BASE_PATH);
+            duplicate.extensions.insert_typed(headers);
+            let duplicate = call(&router, duplicate).await;
+            assert_eq!(duplicate.status, StatusCode::BAD_REQUEST);
         });
     }
 
@@ -5048,131 +5760,92 @@ mod tests {
             assert!(!CONTENT_SECURITY_POLICY.contains("unsafe-eval"));
 
             let router = build_router(state(30_000, unix_ms()));
-            let css = match router
-                .clone()
-                .oneshot(request(Method::GET, FRONTEND_CSS_PATH, "127.0.0.1"))
-                .await
-            {
-                Ok(value) => value,
-                Err(error) => match error {},
-            };
-            assert_eq!(css.status(), StatusCode::OK);
+            let css = call(&router, request("GET", FRONTEND_CSS_PATH, "127.0.0.1")).await;
+            assert_eq!(css.status, StatusCode::OK);
             assert_eq!(
-                css.headers()
-                    .get(header::CONTENT_TYPE)
-                    .and_then(|value| value.to_str().ok()),
+                css.header_value("content-type"),
                 Some("text/css; charset=utf-8")
             );
             assert_eq!(
-                css.headers()
-                    .get(header::CACHE_CONTROL)
-                    .and_then(|value| value.to_str().ok()),
+                css.header_value("cache-control"),
                 Some("no-store, max-age=0")
             );
-            let css_text = body_text(css).await;
+            let css_text = body_text(css);
             assert_eq!(css_text.as_bytes(), APP_CSS);
 
-            let javascript = match router
-                .clone()
-                .oneshot(request(Method::GET, FRONTEND_JS_PATH, "localhost:7391"))
-                .await
-            {
-                Ok(value) => value,
-                Err(error) => match error {},
-            };
-            assert_eq!(javascript.status(), StatusCode::OK);
+            let javascript =
+                call(&router, request("GET", FRONTEND_JS_PATH, "localhost:7391")).await;
+            assert_eq!(javascript.status, StatusCode::OK);
             assert_eq!(
-                javascript
-                    .headers()
-                    .get(header::CONTENT_TYPE)
-                    .and_then(|value| value.to_str().ok()),
+                javascript.header_value("content-type"),
                 Some("text/javascript; charset=utf-8")
             );
-            let script = body_text(javascript).await;
+            let script = body_text(javascript);
             assert_eq!(script.as_bytes(), APP_JS);
-            let files = router
-                .clone()
-                .oneshot(request(Method::GET, CLIENT_FILES_PATH, "localhost:7391"))
-                .await
-                .unwrap_or_else(|error| match error {});
-            assert_eq!(files.status(), StatusCode::OK);
+            let files = call(&router, request("GET", CLIENT_FILES_PATH, "localhost:7391")).await;
+            assert_eq!(files.status, StatusCode::OK);
             assert_eq!(
-                files
-                    .headers()
-                    .get(header::CACHE_CONTROL)
-                    .and_then(|v| v.to_str().ok()),
+                files.header_value("cache-control"),
                 Some("no-store, max-age=0")
             );
-            let files = body_text(files).await;
+            let files = body_text(files);
             assert_eq!(files.as_bytes(), CLIENT_FILES_JS);
             assert!(!files.contains("innerHTML"));
             assert!(!files.contains("eval("));
-            let palette = router
-                .clone()
-                .oneshot(request(Method::GET, CODEX_PALETTE_PATH, "localhost:7391"))
-                .await
-                .unwrap_or_else(|error| match error {});
-            assert_eq!(palette.status(), StatusCode::OK);
-            let palette = body_text(palette).await;
+            let palette = call(
+                &router,
+                request("GET", CODEX_PALETTE_PATH, "localhost:7391"),
+            )
+            .await;
+            assert_eq!(palette.status, StatusCode::OK);
+            let palette = body_text(palette);
             assert_eq!(palette.as_bytes(), CODEX_PALETTE_JS);
             assert!(!palette.contains("innerHTML"));
             assert!(!palette.contains("eval("));
-            let copy = router
-                .clone()
-                .oneshot(request(Method::GET, TERMINAL_COPY_PATH, "localhost:7391"))
-                .await
-                .unwrap_or_else(|error| match error {});
-            assert_eq!(copy.status(), StatusCode::OK);
-            let copy = body_text(copy).await;
+            let copy = call(
+                &router,
+                request("GET", TERMINAL_COPY_PATH, "localhost:7391"),
+            )
+            .await;
+            assert_eq!(copy.status, StatusCode::OK);
+            let copy = body_text(copy);
             assert_eq!(copy.as_bytes(), TERMINAL_COPY_JS);
             assert!(!copy.contains("innerHTML"));
-            let scroll = router
-                .clone()
-                .oneshot(request(Method::GET, TERMINAL_SCROLL_PATH, "localhost:7391"))
-                .await
-                .unwrap_or_else(|error| match error {});
-            assert_eq!(scroll.status(), StatusCode::OK);
-            let scroll = body_text(scroll).await;
+            let scroll = call(
+                &router,
+                request("GET", TERMINAL_SCROLL_PATH, "localhost:7391"),
+            )
+            .await;
+            assert_eq!(scroll.status, StatusCode::OK);
+            let scroll = body_text(scroll);
             assert_eq!(scroll.as_bytes(), TERMINAL_SCROLL_JS);
 
-            let session = router
-                .clone()
-                .oneshot(request(
-                    Method::GET,
-                    TERMINAL_SESSION_PATH,
-                    "localhost:7391",
-                ))
-                .await
-                .unwrap_or_else(|error| match error {});
-            assert_eq!(session.status(), StatusCode::OK);
-            let session = body_text(session).await;
+            let session = call(
+                &router,
+                request("GET", TERMINAL_SESSION_PATH, "localhost:7391"),
+            )
+            .await;
+            assert_eq!(session.status, StatusCode::OK);
+            let session = body_text(session);
             assert_eq!(session.as_bytes(), TERMINAL_SESSION_JS);
             assert!(!session.contains("innerHTML"));
             assert!(!scroll.contains("innerHTML"));
             assert!(!scroll.contains("eval("));
-            let window_home = router
-                .clone()
-                .oneshot(request(Method::GET, WINDOW_HOME_PATH, "localhost:7391"))
-                .await
-                .unwrap_or_else(|error| match error {});
-            assert_eq!(window_home.status(), StatusCode::OK);
-            let window_home = body_text(window_home).await;
+            let window_home =
+                call(&router, request("GET", WINDOW_HOME_PATH, "localhost:7391")).await;
+            assert_eq!(window_home.status, StatusCode::OK);
+            let window_home = body_text(window_home);
             assert_eq!(window_home.as_bytes(), WINDOW_HOME_JS);
             assert!(!window_home.contains("innerHTML"));
             assert!(!window_home.contains("eval("));
-            let workspace = router
-                .oneshot(request(Method::GET, WORKSPACE_UI_PATH, "localhost:7391"))
-                .await
-                .unwrap_or_else(|error| match error {});
-            assert_eq!(workspace.status(), StatusCode::OK);
+            let workspace =
+                call(&router, request("GET", WORKSPACE_UI_PATH, "localhost:7391")).await;
+            assert_eq!(workspace.status, StatusCode::OK);
             assert_eq!(
-                workspace
-                    .headers()
-                    .get(header::CACHE_CONTROL)
-                    .and_then(|value| value.to_str().ok()),
+                workspace.header_value("cache-control"),
                 Some("no-store, max-age=0")
             );
-            let workspace = body_text(workspace).await;
+            let workspace = body_text(workspace);
             assert_eq!(workspace.as_bytes(), WORKSPACE_UI_JS);
             assert!(!workspace.contains("innerHTML"));
             assert!(!workspace.contains("eval("));
@@ -5280,20 +5953,13 @@ mod tests {
     fn versioned_json_and_not_found_contracts_are_deterministic() {
         runtime().block_on(async {
             let router = build_router(state(30_000, unix_ms()));
-            let snapshot = match router
-                .clone()
-                .oneshot(request(
-                    Method::GET,
-                    "/_termdeck/api/v1/snapshot",
-                    "127.0.0.1",
-                ))
-                .await
-            {
-                Ok(value) => value,
-                Err(error) => match error {},
-            };
-            assert_eq!(snapshot.status(), StatusCode::OK);
-            let text = body_text(snapshot).await;
+            let snapshot = call(
+                &router,
+                request("GET", "/_termdeck/api/v1/snapshot", "127.0.0.1"),
+            )
+            .await;
+            assert_eq!(snapshot.status, StatusCode::OK);
+            let text = body_text(snapshot);
             assert!(text.contains("\"schema\":\"termdeck.host-snapshot.v1\""));
             assert!(text.contains("\"revision_text\":\"42\""));
             assert!(text.contains("\"path\":\"/random\""));
@@ -5315,24 +5981,15 @@ mod tests {
                 );
             }
 
-            let missing = match router
-                .clone()
-                .oneshot(request(Method::GET, "/missing", "127.0.0.1"))
-                .await
-            {
-                Ok(value) => value,
-                Err(error) => match error {},
-            };
-            assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+            let missing = call(&router, request("GET", "/missing", "127.0.0.1")).await;
+            assert_eq!(missing.status, StatusCode::NOT_FOUND);
 
-            let internal = match router
-                .oneshot(request(Method::GET, "/_termdeck/not-a-route", "127.0.0.1"))
-                .await
-            {
-                Ok(value) => value,
-                Err(error) => match error {},
-            };
-            assert_eq!(internal.status(), StatusCode::NOT_FOUND);
+            let internal = call(
+                &router,
+                request("GET", "/_termdeck/not-a-route", "127.0.0.1"),
+            )
+            .await;
+            assert_eq!(internal.status, StatusCode::NOT_FOUND);
         });
     }
 
@@ -5340,38 +5997,16 @@ mod tests {
     fn host_origin_and_method_guards_fail_closed() {
         runtime().block_on(async {
             let router = build_router(state(30_000, unix_ms()));
-            let foreign_host = match router
-                .clone()
-                .oneshot(request(Method::GET, "/", "termdeck.example"))
-                .await
-            {
-                Ok(value) => value,
-                Err(error) => match error {},
-            };
-            assert_eq!(foreign_host.status(), StatusCode::MISDIRECTED_REQUEST);
+            let foreign_host = call(&router, request("GET", "/", "termdeck.example")).await;
+            assert_eq!(foreign_host.status, MISDIRECTED_REQUEST);
 
-            let mut foreign_origin = request(Method::GET, "/", "127.0.0.1");
-            foreign_origin.headers_mut().insert(
-                header::ORIGIN,
-                match "https://evil.example".parse() {
-                    Ok(value) => value,
-                    Err(error) => panic!("invalid test origin: {error}"),
-                },
-            );
-            let foreign_origin = match router.clone().oneshot(foreign_origin).await {
-                Ok(value) => value,
-                Err(error) => match error {},
-            };
-            assert_eq!(foreign_origin.status(), StatusCode::MISDIRECTED_REQUEST);
+            let foreign_origin =
+                request("GET", "/", "127.0.0.1").with_header("origin", "https://evil.example");
+            let foreign_origin = call(&router, foreign_origin).await;
+            assert_eq!(foreign_origin.status, MISDIRECTED_REQUEST);
 
-            let mutation = match router
-                .oneshot(request(Method::POST, "/", "127.0.0.1"))
-                .await
-            {
-                Ok(value) => value,
-                Err(error) => match error {},
-            };
-            assert_eq!(mutation.status(), StatusCode::METHOD_NOT_ALLOWED);
+            let mutation = call(&router, request("POST", "/", "127.0.0.1")).await;
+            assert_eq!(mutation.status, StatusCode::METHOD_NOT_ALLOWED);
         });
     }
 
@@ -5392,14 +6027,9 @@ mod tests {
                 app_state.cache.availability(now),
                 CacheAvailability::Expired
             ));
-            let response = match build_router(app_state)
-                .oneshot(request(Method::GET, "/", "127.0.0.1"))
-                .await
-            {
-                Ok(value) => value,
-                Err(error) => match error {},
-            };
-            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            let router = build_router(app_state);
+            let response = call(&router, request("GET", "/", "127.0.0.1")).await;
+            assert_eq!(response.status, StatusCode::SERVICE_UNAVAILABLE);
         });
     }
 
@@ -5435,25 +6065,21 @@ mod tests {
 
     #[test]
     fn many_viewers_do_not_create_control_state_or_unbounded_handlers() {
-        runtime().block_on(async {
-            let router = build_router(state(30_000, unix_ms()));
-            let mut tasks = JoinSet::new();
+        let rt = runtime();
+        let handle = rt.handle();
+        rt.block_on(async {
+            let router = Arc::new(build_router(state(30_000, unix_ms())));
+            let mut tasks = Vec::with_capacity(64);
             for _index in 0..64 {
-                let clone = router.clone();
-                tasks.spawn(async move {
-                    clone
-                        .oneshot(request(Method::GET, "/random", "127.0.0.1"))
-                        .await
-                });
+                let clone = Arc::clone(&router);
+                tasks.push(handle.spawn(async move {
+                    call(&clone, request("GET", "/random", "127.0.0.1")).await
+                }));
             }
             let mut completed = 0usize;
-            while let Some(result) = tasks.join_next().await {
-                let response = match result {
-                    Ok(Ok(value)) => value,
-                    Ok(Err(error)) => match error {},
-                    Err(error) => panic!("viewer task failed: {error}"),
-                };
-                assert_eq!(response.status(), StatusCode::OK);
+            for task in tasks {
+                let response = task.await;
+                assert_eq!(response.status, StatusCode::OK);
                 completed = completed.saturating_add(1);
             }
             assert_eq!(completed, 64);
@@ -5482,33 +6108,24 @@ mod tests {
         runtime().block_on(async {
             let state = state(30_000, unix_ms());
             let router = build_router(state.clone());
-            for path in ["/_termdeck/api/v1/snapshot", "/_termdeck/api/v1/windows/random"] {
-                let first = router
-                    .clone()
-                    .oneshot(request(Method::GET, path, "127.0.0.1"))
-                    .await
-                    .unwrap_or_else(|error| match error {});
-                assert_eq!(first.status(), StatusCode::OK);
+            for path in [
+                "/_termdeck/api/v1/snapshot",
+                "/_termdeck/api/v1/windows/random",
+            ] {
+                let first = call(&router, request("GET", path, "127.0.0.1")).await;
+                assert_eq!(first.status, StatusCode::OK);
                 let etag = first
-                    .headers()
-                    .get(header::ETAG)
-                    .and_then(|value| value.to_str().ok())
+                    .header_value("etag")
                     .map(str::to_owned)
                     .unwrap_or_default();
                 assert!(!etag.is_empty());
 
-                let mut conditional = request(Method::GET, path, "127.0.0.1");
-                if let Ok(value) = HeaderValue::from_str(etag.as_str()) {
-                    conditional.headers_mut().insert(header::IF_NONE_MATCH, value);
-                }
-                let cached = router
-                    .clone()
-                    .oneshot(conditional)
-                    .await
-                    .unwrap_or_else(|error| match error {});
-                assert_eq!(cached.status(), StatusCode::NOT_MODIFIED);
+                let conditional =
+                    request("GET", path, "127.0.0.1").with_header("if-none-match", etag.as_str());
+                let cached = call(&router, conditional).await;
+                assert_eq!(cached.status, StatusCode::NOT_MODIFIED);
                 assert_eq!(
-                    cached.headers().get(header::CACHE_CONTROL).and_then(|v| v.to_str().ok()),
+                    cached.header_value("cache-control"),
                     Some("no-store, max-age=0")
                 );
             }
@@ -5536,17 +6153,21 @@ mod tests {
 
 #[cfg(test)]
 mod auth_integration_tests {
-    use super::auth_http::CSRF_HEADER_NAME;
+    use super::auth_http::{CSRF_HEADER_NAME, HeaderMap};
     use super::{
         APP_CSS, AppState, ConfigAction, EXTERNAL_BASE_PATH, FORWARDED_HOST_HEADER,
         FORWARDED_PREFIX_HEADER, FORWARDED_PROTO_HEADER, HttpAuth, LOGIN_PATH, LOGOUT_PATH,
-        MAX_PASSWORD_OPERATIONS, PAIRING_PATH, RefreshActivity, RenderedSnapshot, SESSION_PATH,
-        SETUP_PATH, ServerConfig, ServerError, SnapshotCache, TERMINAL_JS_PATH,
-        advance_auth_time_fence, build_router, ensure_auth_directory, loopback_authority,
-        parse_pairing_form, unix_ms,
+        MAX_PASSWORD_OPERATIONS, MISDIRECTED_REQUEST, PAIRING_PATH, RefreshActivity,
+        RenderedSnapshot, SESSION_PATH, SETUP_PATH, ServerConfig, ServerError, SnapshotCache,
+        TERMINAL_JS_PATH, advance_auth_time_fence, build_router, ensure_auth_directory,
+        loopback_authority, parse_pairing_form, unix_ms,
     };
-    use axum::body::{Body, to_bytes};
-    use axum::http::{HeaderValue, Method, Request, StatusCode, header};
+    use asupersync::bytes::Bytes;
+    use asupersync::runtime::{Runtime, RuntimeBuilder};
+    use asupersync::sync::{OwnedSemaphorePermit, Semaphore};
+    use asupersync::time::{sleep, timeout, wall_now};
+    use asupersync::web::extract::Request;
+    use asupersync::web::{Response, Router, StatusCode};
     use std::ffi::OsString;
     use std::fs::{self, DirBuilder};
     use std::path::{Path, PathBuf};
@@ -5560,9 +6181,6 @@ mod auth_integration_tests {
         HostId, HostSnapshot, OwnerId, PaneId, PaneSnapshot, PaneStatus, SessionId, WindowId,
         WindowRoute, WindowSnapshot,
     };
-    use tokio::runtime::{Builder, Runtime};
-    use tokio::sync::Semaphore;
-    use tower::ServiceExt;
     use zeroize::Zeroizing;
 
     #[cfg(unix)]
@@ -5609,12 +6227,12 @@ mod auth_integration_tests {
 
     #[derive(Clone)]
     struct CookieJar {
-        header: HeaderValue,
-        csrf: HeaderValue,
+        header: String,
+        csrf: String,
     }
 
     fn runtime() -> Runtime {
-        match Builder::new_current_thread().enable_all().build() {
+        match RuntimeBuilder::current_thread().build() {
             Ok(value) => value,
             Err(error) => panic!("could not create HTTP auth test runtime: {error}"),
         }
@@ -5693,88 +6311,71 @@ mod auth_integration_tests {
                 auth: Some(Arc::new(auth)),
                 terminal: None,
                 tab_actions: None,
+                runtime: None,
             },
             invitations,
         }
     }
 
-    fn request(method: Method, uri: &str, body: Body) -> Request<Body> {
-        Request::builder()
-            .method(method)
-            .uri(uri)
-            .header(header::HOST, TEST_HOST)
-            .body(body)
-            .unwrap_or_else(|error| panic!("could not build HTTP auth request: {error}"))
+    fn request(method: &str, uri: &str, body: impl Into<Bytes>) -> Request {
+        let (path, query) = match uri.split_once('?') {
+            Some((p, q)) => (p, Some(q)),
+            None => (uri, None),
+        };
+        let mut req = Request::new(method, path)
+            .with_header("host", TEST_HOST)
+            .with_body(body.into());
+        if let Some(q) = query {
+            req = req.with_query(q);
+        }
+        req
     }
 
-    fn with_external_prefix(mut request: Request<Body>) -> Request<Body> {
-        request.headers_mut().insert(
-            FORWARDED_PREFIX_HEADER,
-            HeaderValue::from_static(EXTERNAL_BASE_PATH),
-        );
-        request
-            .headers_mut()
-            .insert(FORWARDED_PROTO_HEADER, HeaderValue::from_static("https"));
-        request.headers_mut().insert(
-            FORWARDED_HOST_HEADER,
-            HeaderValue::from_static("maxchat.semiotech.org"),
-        );
-        request
+    fn with_external_prefix(req: Request) -> Request {
+        req.with_header(FORWARDED_PREFIX_HEADER, EXTERNAL_BASE_PATH)
+            .with_header(FORWARDED_PROTO_HEADER, "https")
+            .with_header(FORWARDED_HOST_HEADER, "maxchat.semiotech.org")
     }
 
-    fn authenticated_get(uri: &str, cookies: &CookieJar) -> Request<Body> {
-        let mut request = request(Method::GET, uri, Body::empty());
-        request
-            .headers_mut()
-            .insert(header::COOKIE, cookies.header.clone());
-        request
+    fn authenticated_get(uri: &str, cookies: &CookieJar) -> Request {
+        request("GET", uri, Bytes::new()).with_header("cookie", cookies.header.as_str())
     }
 
     fn unsafe_request(
-        method: Method,
+        method: &str,
         uri: &str,
-        body: Body,
+        body: impl Into<Bytes>,
         cookies: Option<&CookieJar>,
         csrf: bool,
-    ) -> Request<Body> {
-        let mut request = request(method, uri, body);
-        let headers = request.headers_mut();
-        headers.insert(
-            header::ORIGIN,
-            HeaderValue::from_static("http://127.0.0.1:7391"),
-        );
-        headers.insert("sec-fetch-site", HeaderValue::from_static("same-origin"));
-        headers.insert("sec-fetch-mode", HeaderValue::from_static("cors"));
+    ) -> Request {
+        let mut req = request(method, uri, body)
+            .with_header("origin", "http://127.0.0.1:7391")
+            .with_header("sec-fetch-site", "same-origin")
+            .with_header("sec-fetch-mode", "cors");
         if let Some(cookies) = cookies {
-            headers.insert(header::COOKIE, cookies.header.clone());
+            req = req.with_header("cookie", cookies.header.as_str());
             if csrf {
-                headers.insert(CSRF_HEADER_NAME, cookies.csrf.clone());
+                req = req.with_header(CSRF_HEADER_NAME, cookies.csrf.as_str());
             }
         }
-        request
+        req
     }
 
     // Keep the double-submit cookie/header pair valid while changing only
     // whether the login exists or owns that CSRF capability.
     fn csrf_cookies(session: Option<&CookieJar>, csrf: &CookieJar) -> CookieJar {
-        let csrf_value = csrf
-            .csrf
-            .to_str()
-            .unwrap_or_else(|error| panic!("invalid fixture CSRF token: {error}"));
+        let csrf_value = csrf.csrf.as_str();
         let mut cookie = format!("termdeck_csrf={csrf_value}");
         if let Some(session) = session {
             let session_pair = session
                 .header
-                .to_str()
-                .unwrap_or_else(|error| panic!("invalid fixture cookie: {error}"))
                 .split("; ")
                 .find(|pair| pair.starts_with("termdeck_session="))
                 .unwrap_or_else(|| panic!("fixture session cookie missing"));
             cookie = format!("{session_pair}; {cookie}");
         }
         CookieJar {
-            header: HeaderValue::from_str(&cookie)
-                .unwrap_or_else(|error| panic!("invalid fixture cookie combination: {error}")),
+            header: cookie,
             csrf: csrf.csrf.clone(),
         }
     }
@@ -5784,53 +6385,34 @@ mod auth_integration_tests {
         body: &serde_json::Value,
         cookies: &CookieJar,
         machine_key: Option<&str>,
-    ) -> Request<Body> {
-        let mut request = unsafe_request(
-            Method::POST,
-            uri,
-            Body::from(body.to_string()),
-            Some(cookies),
-            true,
-        );
-        request.headers_mut().insert(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("application/json"),
-        );
+    ) -> Request {
+        let mut req = unsafe_request("POST", uri, body.to_string(), Some(cookies), true)
+            .with_header("content-type", "application/json");
         if let Some(key) = machine_key {
-            request.headers_mut().insert(
-                super::machine_http::MACHINE_HEADER,
-                HeaderValue::from_str(key)
-                    .unwrap_or_else(|error| panic!("invalid fixture machine key: {error}")),
-            );
+            req = req.with_header(super::machine_http::MACHINE_HEADER, key);
         }
-        request
+        req
     }
 
-    async fn call(router: &axum::Router, request: Request<Body>) -> axum::response::Response {
-        router
-            .clone()
-            .oneshot(request)
-            .await
-            .unwrap_or_else(|error| match error {})
+    async fn call(router: &Router, request: Request) -> Response {
+        let cx = super::current_cx();
+        router.handle_with_cx(&cx, request).await
     }
 
-    async fn expect_json(
-        response: axum::response::Response,
-        status: StatusCode,
-    ) -> serde_json::Value {
-        assert_eq!(response.status(), status);
-        serde_json::from_str(&body_text(response).await)
+    fn expect_json(response: Response, status: StatusCode) -> serde_json::Value {
+        assert_eq!(response.status, status);
+        serde_json::from_str(&body_text(response))
             .unwrap_or_else(|error| panic!("invalid HTTP fixture JSON: {error}"))
     }
 
-    async fn assert_error(response: axum::response::Response, status: StatusCode, message: &str) {
+    fn assert_error(response: Response, status: StatusCode, message: &str) {
         if status == StatusCode::UNAUTHORIZED {
             assert_eq!(
-                response.headers().get(header::WWW_AUTHENTICATE),
-                Some(&HeaderValue::from_static("TermDeckSession")),
+                response.header_value("www-authenticate"),
+                Some("TermDeckSession"),
             );
         }
-        let value = expect_json(response, status).await;
+        let value = expect_json(response, status);
         assert_eq!(value["error"], message);
     }
 
@@ -5848,7 +6430,7 @@ mod auth_integration_tests {
             .unwrap_or_else(|error| panic!("could not expire fixture sessions: {error}"));
     }
 
-    async fn fresh_login(fixture: &AuthFixture, router: &axum::Router) -> CookieJar {
+    async fn fresh_login(fixture: &AuthFixture, router: &Router) -> CookieJar {
         let auth = fixture
             .state
             .auth
@@ -5862,14 +6444,10 @@ mod auth_integration_tests {
         pair(router, invitation.secret().expose_secret()).await
     }
 
-    fn pairing_request(secret: &str) -> Request<Body> {
+    fn pairing_request(secret: &str) -> Request {
         let body = format!("invitation={secret}");
-        let mut request = unsafe_request(Method::POST, PAIRING_PATH, Body::from(body), None, false);
-        request.headers_mut().insert(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("application/x-www-form-urlencoded"),
-        );
-        request
+        unsafe_request("POST", PAIRING_PATH, body, None, false)
+            .with_header("content-type", "application/x-www-form-urlencoded")
     }
 
     fn password_request(
@@ -5877,7 +6455,7 @@ mod auth_integration_tests {
         password: &str,
         confirmation: Option<&str>,
         label: &str,
-    ) -> Request<Body> {
+    ) -> Request {
         let mut body = format!("password={password}&label={label}");
         if let Some(confirmation) = confirmation {
             body.push_str("&confirm=");
@@ -5886,22 +6464,15 @@ mod auth_integration_tests {
         password_form_request(path, body)
     }
 
-    fn password_form_request(path: &str, body: String) -> Request<Body> {
-        let mut request = unsafe_request(Method::POST, path, Body::from(body), None, false);
-        request.headers_mut().insert(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("application/x-www-form-urlencoded"),
-        );
-        request
+    fn password_form_request(path: &str, body: String) -> Request {
+        unsafe_request("POST", path, body, None, false)
+            .with_header("content-type", "application/x-www-form-urlencoded")
     }
 
-    fn cookies_from_response(response: &axum::response::Response) -> CookieJar {
+    fn cookies_from_response(response: &Response) -> CookieJar {
         let mut session_pair: Option<String> = None;
         let mut csrf_pair: Option<String> = None;
-        for value in response.headers().get_all(header::SET_COOKIE).iter() {
-            let text = value
-                .to_str()
-                .unwrap_or_else(|error| panic!("invalid HTTP auth Set-Cookie: {error}"));
+        for text in &response.set_cookies {
             let pair = text
                 .split(';')
                 .next()
@@ -5925,35 +6496,20 @@ mod auth_integration_tests {
             .map(|(_name, value)| value)
             .unwrap_or_else(|| panic!("invalid CSRF cookie pair"));
         CookieJar {
-            header: HeaderValue::from_str(format!("{session_pair}; {csrf_pair}").as_str())
-                .unwrap_or_else(|error| panic!("invalid combined HTTP auth cookie: {error}")),
-            csrf: HeaderValue::from_str(csrf_value)
-                .unwrap_or_else(|error| panic!("invalid HTTP auth CSRF value: {error}")),
+            header: format!("{session_pair}; {csrf_pair}"),
+            csrf: csrf_value.to_owned(),
         }
     }
 
-    async fn body_text(response: axum::response::Response) -> String {
-        let bytes = to_bytes(response.into_body(), 2 * 1024 * 1024)
-            .await
-            .unwrap_or_else(|error| panic!("could not read HTTP auth response: {error}"));
-        String::from_utf8(bytes.to_vec())
+    fn body_text(response: Response) -> String {
+        String::from_utf8(response.body.to_vec())
             .unwrap_or_else(|error| panic!("HTTP auth response was not UTF-8: {error}"))
     }
 
-    async fn pair(router: &axum::Router, secret: &str) -> CookieJar {
-        let response = router
-            .clone()
-            .oneshot(pairing_request(secret))
-            .await
-            .unwrap_or_else(|error| match error {});
-        assert_eq!(response.status(), StatusCode::SEE_OTHER);
-        assert_eq!(
-            response
-                .headers()
-                .get(header::LOCATION)
-                .and_then(|value| value.to_str().ok()),
-            Some("/")
-        );
+    async fn pair(router: &Router, secret: &str) -> CookieJar {
+        let response = call(router, pairing_request(secret)).await;
+        assert_eq!(response.status, StatusCode::SEE_OTHER);
+        assert_eq!(response.header_value("location"), Some("/"));
         cookies_from_response(&response)
     }
 
@@ -5978,28 +6534,18 @@ mod auth_integration_tests {
                 tab_actions: None,
                 refresh: None,
                 activity: RefreshActivity::default(),
+                runtime: None,
             });
-            let home = router
-                .clone()
-                .oneshot(request(Method::GET, "/", Body::empty()))
-                .await
-                .unwrap_or_else(|error| match error {});
-            assert_eq!(home.status(), StatusCode::OK);
-            let pairing = router
-                .clone()
-                .oneshot(request(Method::GET, PAIRING_PATH, Body::empty()))
-                .await
-                .unwrap_or_else(|error| match error {});
-            assert_eq!(pairing.status(), StatusCode::NOT_FOUND);
-            let session = router
-                .oneshot(request(
-                    Method::GET,
-                    "/_termdeck/api/v1/session",
-                    Body::empty(),
-                ))
-                .await
-                .unwrap_or_else(|error| match error {});
-            assert_eq!(session.status(), StatusCode::NOT_FOUND);
+            let home = call(&router, request("GET", "/", Bytes::new())).await;
+            assert_eq!(home.status, StatusCode::OK);
+            let pairing = call(&router, request("GET", PAIRING_PATH, Bytes::new())).await;
+            assert_eq!(pairing.status, StatusCode::NOT_FOUND);
+            let session = call(
+                &router,
+                request("GET", "/_termdeck/api/v1/session", Bytes::new()),
+            )
+            .await;
+            assert_eq!(session.status, StatusCode::NOT_FOUND);
         });
     }
 
@@ -6010,91 +6556,63 @@ mod auth_integration_tests {
             let router = build_router(fixture.state.clone());
             let password = "termdeck-test-owner-password-2026";
 
-            let home = router
-                .clone()
-                .oneshot(with_external_prefix(request(
-                    Method::GET,
-                    "/",
-                    Body::empty(),
-                )))
-                .await
-                .unwrap_or_else(|error| match error {});
-            assert_eq!(home.status(), StatusCode::SEE_OTHER);
+            let home = call(
+                &router,
+                with_external_prefix(request("GET", "/", Bytes::new())),
+            )
+            .await;
+            assert_eq!(home.status, StatusCode::SEE_OTHER);
             assert_eq!(
-                home.headers()
-                    .get(header::LOCATION)
-                    .and_then(|value| value.to_str().ok()),
+                home.header_value("location"),
                 Some("/t1000/_termdeck/login")
             );
 
-            let login = router
-                .clone()
-                .oneshot(with_external_prefix(request(
-                    Method::GET,
-                    LOGIN_PATH,
-                    Body::empty(),
-                )))
-                .await
-                .unwrap_or_else(|error| match error {});
-            assert_eq!(login.status(), StatusCode::SEE_OTHER);
+            let login = call(
+                &router,
+                with_external_prefix(request("GET", LOGIN_PATH, Bytes::new())),
+            )
+            .await;
+            assert_eq!(login.status, StatusCode::SEE_OTHER);
             assert_eq!(
-                login
-                    .headers()
-                    .get(header::LOCATION)
-                    .and_then(|value| value.to_str().ok()),
+                login.header_value("location"),
                 Some("/t1000/_termdeck/setup")
             );
 
-            let setup_page = router
-                .clone()
-                .oneshot(with_external_prefix(request(
-                    Method::GET,
-                    SETUP_PATH,
-                    Body::empty(),
-                )))
-                .await
-                .unwrap_or_else(|error| match error {});
-            assert_eq!(setup_page.status(), StatusCode::OK);
-            let setup_text = body_text(setup_page).await;
+            let setup_page = call(
+                &router,
+                with_external_prefix(request("GET", SETUP_PATH, Bytes::new())),
+            )
+            .await;
+            assert_eq!(setup_page.status, StatusCode::OK);
+            let setup_text = body_text(setup_page);
             assert!(setup_text.contains(r#"href="/t1000/_termdeck/assets/v9/app.css?h="#));
             assert!(setup_text.contains(r#"action="/t1000/_termdeck/setup""#));
             assert!(!setup_text.contains("__TERMDECK_BASE_PATH__"));
 
-            let setup = router
-                .clone()
-                .oneshot(with_external_prefix(password_request(
+            let setup = call(
+                &router,
+                with_external_prefix(password_request(
                     SETUP_PATH,
                     password,
                     Some(password),
                     "External browser",
-                )))
-                .await
-                .unwrap_or_else(|error| match error {});
-            assert_eq!(setup.status(), StatusCode::SEE_OTHER);
-            assert_eq!(
-                setup
-                    .headers()
-                    .get(header::LOCATION)
-                    .and_then(|value| value.to_str().ok()),
-                Some("/t1000/")
-            );
-            for value in setup.headers().get_all(header::SET_COOKIE).iter() {
-                let value = value
-                    .to_str()
-                    .unwrap_or_else(|error| panic!("invalid prefixed Set-Cookie: {error}"));
+                )),
+            )
+            .await;
+            assert_eq!(setup.status, StatusCode::SEE_OTHER);
+            assert_eq!(setup.header_value("location"), Some("/t1000/"));
+            for value in &setup.set_cookies {
                 assert!(value.contains("; Path=/t1000;"));
                 assert!(!value.contains("; Path=/;"));
             }
             let cookies = cookies_from_response(&setup);
 
-            let authenticated = router
-                .oneshot(with_external_prefix(authenticated_get(
-                    "/_termdeck/api/v1/snapshot",
-                    &cookies,
-                )))
-                .await
-                .unwrap_or_else(|error| match error {});
-            assert_eq!(authenticated.status(), StatusCode::OK);
+            let authenticated = call(
+                &router,
+                with_external_prefix(authenticated_get("/_termdeck/api/v1/snapshot", &cookies)),
+            )
+            .await;
+            assert_eq!(authenticated.status, StatusCode::OK);
         });
     }
 
@@ -6120,13 +6638,9 @@ mod auth_integration_tests {
                     format!("password={password}"),
                 ),
             ] {
-                let page = router
-                    .clone()
-                    .oneshot(request(Method::GET, path, Body::empty()))
-                    .await
-                    .unwrap_or_else(|error| match error {});
-                assert_eq!(page.status(), StatusCode::OK);
-                let html = body_text(page).await;
+                let page = call(&router, request("GET", path, Bytes::new())).await;
+                assert_eq!(page.status, StatusCode::OK);
+                let html = body_text(page);
                 assert_eq!(html.matches("<input ").count(), input_count);
                 assert_eq!(html.matches(r#"type="password""#).count(), input_count);
                 assert!(html.contains(format!(r#"autocomplete="{autocomplete}""#).as_str()));
@@ -6136,29 +6650,17 @@ mod auth_integration_tests {
                 assert!(!html.contains("Device name"));
                 assert!(!html.contains(r#"name="label""#));
 
-                let response = router
-                    .clone()
-                    .oneshot(password_form_request(path, form))
-                    .await
-                    .unwrap_or_else(|error| match error {});
-                assert_eq!(response.status(), StatusCode::SEE_OTHER);
+                let response = call(&router, password_form_request(path, form)).await;
+                assert_eq!(response.status, StatusCode::SEE_OTHER);
                 sessions.push(cookies_from_response(&response));
             }
 
             // An automatic display label must not merge or revoke browser sessions.
             assert_ne!(sessions[0].header, sessions[1].header);
             for cookies in &sessions {
-                let session = router
-                    .clone()
-                    .oneshot(authenticated_get(SESSION_PATH, cookies))
-                    .await
-                    .unwrap_or_else(|error| match error {});
-                assert_eq!(session.status(), StatusCode::OK);
-                assert!(
-                    body_text(session)
-                        .await
-                        .contains(r#""device_label":"Browser""#)
-                );
+                let session = call(&router, authenticated_get(SESSION_PATH, cookies)).await;
+                assert_eq!(session.status, StatusCode::OK);
+                assert!(body_text(session).contains(r#""device_label":"Browser""#));
             }
 
             for (form, status) in [
@@ -6168,14 +6670,10 @@ mod auth_integration_tests {
                     StatusCode::UNAUTHORIZED,
                 ),
             ] {
-                let response = router
-                    .clone()
-                    .oneshot(password_form_request(LOGIN_PATH, form))
-                    .await
-                    .unwrap_or_else(|error| match error {});
-                assert_eq!(response.status(), status);
-                assert!(!response.headers().contains_key(header::SET_COOKIE));
-                let html = body_text(response).await;
+                let response = call(&router, password_form_request(LOGIN_PATH, form)).await;
+                assert_eq!(response.status, status);
+                assert!(response.set_cookies.is_empty());
+                let html = body_text(response);
                 assert_eq!(html.matches("<input ").count(), 1);
                 assert!(html.contains(r#"aria-invalid="true" aria-describedby="auth-error""#));
                 assert!(html.contains(r#"class="auth-error" role="alert""#));
@@ -6192,74 +6690,40 @@ mod auth_integration_tests {
             let router = build_router(fixture.state.clone());
             let password = "correct-password-123";
 
-            let unauthenticated_home = router
-                .clone()
-                .oneshot(request(Method::GET, "/", Body::empty()))
-                .await
-                .unwrap_or_else(|error| match error {});
-            assert_eq!(unauthenticated_home.status(), StatusCode::SEE_OTHER);
+            let unauthenticated_home = call(&router, request("GET", "/", Bytes::new())).await;
+            assert_eq!(unauthenticated_home.status, StatusCode::SEE_OTHER);
             assert_eq!(
-                unauthenticated_home
-                    .headers()
-                    .get(header::LOCATION)
-                    .and_then(|value| value.to_str().ok()),
+                unauthenticated_home.header_value("location"),
                 Some(LOGIN_PATH)
             );
 
-            let login_before_setup = router
-                .clone()
-                .oneshot(request(Method::GET, LOGIN_PATH, Body::empty()))
-                .await
-                .unwrap_or_else(|error| match error {});
-            assert_eq!(login_before_setup.status(), StatusCode::SEE_OTHER);
+            let login_before_setup = call(&router, request("GET", LOGIN_PATH, Bytes::new())).await;
+            assert_eq!(login_before_setup.status, StatusCode::SEE_OTHER);
             assert_eq!(
-                login_before_setup
-                    .headers()
-                    .get(header::LOCATION)
-                    .and_then(|value| value.to_str().ok()),
+                login_before_setup.header_value("location"),
                 Some(SETUP_PATH)
             );
 
-            let setup_page = router
-                .clone()
-                .oneshot(request(Method::GET, SETUP_PATH, Body::empty()))
-                .await
-                .unwrap_or_else(|error| match error {});
-            assert_eq!(setup_page.status(), StatusCode::OK);
-            let setup_text = body_text(setup_page).await;
+            let setup_page = call(&router, request("GET", SETUP_PATH, Bytes::new())).await;
+            assert_eq!(setup_page.status, StatusCode::OK);
+            let setup_text = body_text(setup_page);
             assert!(setup_text.contains("Choose your t1000 password"));
             assert!(!setup_text.contains("invitation"));
 
-            let mismatch = router
-                .clone()
-                .oneshot(password_request(
-                    SETUP_PATH,
-                    password,
-                    Some("different-password"),
-                    "Laptop",
-                ))
-                .await
-                .unwrap_or_else(|error| match error {});
-            assert_eq!(mismatch.status(), StatusCode::BAD_REQUEST);
+            let mismatch = call(
+                &router,
+                password_request(SETUP_PATH, password, Some("different-password"), "Laptop"),
+            )
+            .await;
+            assert_eq!(mismatch.status, StatusCode::BAD_REQUEST);
 
-            let setup = router
-                .clone()
-                .oneshot(password_request(
-                    SETUP_PATH,
-                    password,
-                    Some(password),
-                    "Laptop",
-                ))
-                .await
-                .unwrap_or_else(|error| match error {});
-            assert_eq!(setup.status(), StatusCode::SEE_OTHER);
-            assert_eq!(
-                setup
-                    .headers()
-                    .get(header::LOCATION)
-                    .and_then(|value| value.to_str().ok()),
-                Some("/")
-            );
+            let setup = call(
+                &router,
+                password_request(SETUP_PATH, password, Some(password), "Laptop"),
+            )
+            .await;
+            assert_eq!(setup.status, StatusCode::SEE_OTHER);
+            assert_eq!(setup.header_value("location"), Some("/"));
             let first_session = cookies_from_response(&setup);
 
             let password_path = fixture._directory.path().join(OWNER_PASSWORD_FILENAME);
@@ -6279,104 +6743,70 @@ mod auth_integration_tests {
                     .any(|window| window == password.as_bytes())
             );
 
-            let authenticated_snapshot = router
-                .clone()
-                .oneshot(authenticated_get(
-                    "/_termdeck/api/v1/snapshot",
-                    &first_session,
-                ))
-                .await
-                .unwrap_or_else(|error| match error {});
-            assert_eq!(authenticated_snapshot.status(), StatusCode::OK);
+            let authenticated_snapshot = call(
+                &router,
+                authenticated_get("/_termdeck/api/v1/snapshot", &first_session),
+            )
+            .await;
+            assert_eq!(authenticated_snapshot.status, StatusCode::OK);
 
-            let setup_after_configuration = router
-                .clone()
-                .oneshot(request(Method::GET, SETUP_PATH, Body::empty()))
-                .await
-                .unwrap_or_else(|error| match error {});
-            assert_eq!(setup_after_configuration.status(), StatusCode::SEE_OTHER);
+            let setup_after_configuration =
+                call(&router, request("GET", SETUP_PATH, Bytes::new())).await;
+            assert_eq!(setup_after_configuration.status, StatusCode::SEE_OTHER);
             assert_eq!(
-                setup_after_configuration
-                    .headers()
-                    .get(header::LOCATION)
-                    .and_then(|value| value.to_str().ok()),
+                setup_after_configuration.header_value("location"),
                 Some(LOGIN_PATH)
             );
 
-            let pairing_after_configuration = router
-                .clone()
-                .oneshot(request(Method::GET, PAIRING_PATH, Body::empty()))
-                .await
-                .unwrap_or_else(|error| match error {});
-            assert_eq!(pairing_after_configuration.status(), StatusCode::SEE_OTHER);
+            let pairing_after_configuration =
+                call(&router, request("GET", PAIRING_PATH, Bytes::new())).await;
+            assert_eq!(pairing_after_configuration.status, StatusCode::SEE_OTHER);
             assert_eq!(
-                pairing_after_configuration
-                    .headers()
-                    .get(header::LOCATION)
-                    .and_then(|value| value.to_str().ok()),
+                pairing_after_configuration.header_value("location"),
                 Some(LOGIN_PATH)
             );
 
-            let logout = router
-                .clone()
-                .oneshot(unsafe_request(
-                    Method::POST,
+            let logout = call(
+                &router,
+                unsafe_request(
+                    "POST",
                     "/_termdeck/api/v1/logout",
-                    Body::empty(),
+                    Bytes::new(),
                     Some(&first_session),
                     true,
-                ))
-                .await
-                .unwrap_or_else(|error| match error {});
-            assert_eq!(logout.status(), StatusCode::OK);
+                ),
+            )
+            .await;
+            assert_eq!(logout.status, StatusCode::OK);
 
-            let wrong_password = router
-                .clone()
-                .oneshot(password_request(
-                    LOGIN_PATH,
-                    "wrong-password",
-                    None,
-                    "Laptop2",
-                ))
-                .await
-                .unwrap_or_else(|error| match error {});
-            assert_eq!(wrong_password.status(), StatusCode::UNAUTHORIZED);
-            assert!(
-                body_text(wrong_password)
-                    .await
-                    .contains("The password was not accepted")
-            );
+            let wrong_password = call(
+                &router,
+                password_request(LOGIN_PATH, "wrong-password", None, "Laptop2"),
+            )
+            .await;
+            assert_eq!(wrong_password.status, StatusCode::UNAUTHORIZED);
+            assert!(body_text(wrong_password).contains("The password was not accepted"));
 
-            let held = Arc::clone(&fixture.state.password_slots)
-                .acquire_owned()
-                .await
+            let held = OwnedSemaphorePermit::try_acquire_arc(&fixture.state.password_slots, 1)
                 .unwrap_or_else(|error| panic!("could not hold password semaphore: {error}"));
-            let capacity = router
-                .clone()
-                .oneshot(password_request(LOGIN_PATH, password, None, "Laptop2"))
-                .await
-                .unwrap_or_else(|error| match error {});
-            assert_eq!(capacity.status(), StatusCode::SERVICE_UNAVAILABLE);
+            let capacity = call(
+                &router,
+                password_request(LOGIN_PATH, password, None, "Laptop2"),
+            )
+            .await;
+            assert_eq!(capacity.status, StatusCode::SERVICE_UNAVAILABLE);
             drop(held);
 
-            let login = router
-                .clone()
-                .oneshot(password_request(LOGIN_PATH, password, None, "Laptop2"))
-                .await
-                .unwrap_or_else(|error| match error {});
-            assert_eq!(login.status(), StatusCode::SEE_OTHER);
+            let login = call(
+                &router,
+                password_request(LOGIN_PATH, password, None, "Laptop2"),
+            )
+            .await;
+            assert_eq!(login.status, StatusCode::SEE_OTHER);
             let second_session = cookies_from_response(&login);
-            let session = router
-                .clone()
-                .oneshot(authenticated_get(SESSION_PATH, &second_session))
-                .await
-                .unwrap_or_else(|error| match error {});
-            assert_eq!(session.status(), StatusCode::OK);
-            assert!(
-                body_text(session)
-                    .await
-                    .contains("\"device_label\":\"Laptop2\"")
-            );
+            let session = call(&router, authenticated_get(SESSION_PATH, &second_session)).await;
+            assert_eq!(session.status, StatusCode::OK);
+            assert!(body_text(session).contains("\"device_label\":\"Laptop2\""));
         });
     }
 
@@ -6404,7 +6834,7 @@ mod auth_integration_tests {
             let owner = pair(&router, fixture.invitations[0].as_str()).await;
             let before = auth_database_bytes(&fixture);
             let response = call(&router, authenticated_get(SESSION_PATH, &owner)).await;
-            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.status, StatusCode::OK);
             let after = auth_database_bytes(&fixture);
             assert_eq!(
                 before, after,
@@ -6418,62 +6848,53 @@ mod auth_integration_tests {
         runtime().block_on(async {
             let fixture = fixture(&["Gate"]);
             let router = build_router(fixture.state.clone());
-            let anonymous = router
-                .clone()
-                .oneshot(request(Method::GET, SESSION_PATH, Body::empty()))
-                .await
-                .unwrap_or_else(|error| match error {});
+            let anonymous = call(&router, request("GET", SESSION_PATH, Bytes::new())).await;
             assert_error(
                 anonymous,
                 StatusCode::UNAUTHORIZED,
                 "authentication-required",
+            );
+            let owner = pair(&router, fixture.invitations[0].as_str()).await;
+            let authenticated = call(&router, authenticated_get(SESSION_PATH, &owner)).await;
+            assert_eq!(authenticated.status, StatusCode::OK);
+            let rejected = call(
+                &router,
+                unsafe_request("POST", LOGOUT_PATH, Bytes::new(), Some(&owner), false),
             )
             .await;
-            let owner = pair(&router, fixture.invitations[0].as_str()).await;
-            let authenticated = router
-                .clone()
-                .oneshot(authenticated_get(SESSION_PATH, &owner))
-                .await
-                .unwrap_or_else(|error| match error {});
-            assert_eq!(authenticated.status(), StatusCode::OK);
-            let rejected = router
-                .clone()
-                .oneshot(unsafe_request(
-                    Method::POST,
-                    LOGOUT_PATH,
-                    Body::empty(),
-                    Some(&owner),
-                    false,
-                ))
-                .await
-                .unwrap_or_else(|error| match error {});
-            assert_error(rejected, StatusCode::FORBIDDEN, "request-forbidden").await;
+            assert_error(rejected, StatusCode::FORBIDDEN, "request-forbidden");
         });
     }
 
     #[test]
     fn the_background_fence_advance_task_starts_and_stops_cleanly() {
-        runtime().block_on(async {
+        let rt = runtime();
+        let rt_handle = rt.handle();
+        rt.block_on(async {
             let fixture = fixture(&["Fence"]);
             let before = auth_database_bytes(&fixture);
-            let handle = tokio::spawn(advance_auth_time_fence(
+            let stop = Arc::new(super::ShutdownFlag::new());
+            let handle = rt_handle.spawn(advance_auth_time_fence(
                 fixture
                     .state
                     .auth
                     .clone()
                     .unwrap_or_else(|| panic!("fixture authentication missing")),
                 Duration::from_millis(20),
+                Arc::clone(&stop),
             ));
-            let advanced = tokio::time::timeout(Duration::from_secs(5), async {
+            let advanced = timeout(wall_now(), Duration::from_secs(5), async {
                 while auth_database_bytes(&fixture) == before {
-                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    sleep(wall_now(), Duration::from_millis(20)).await;
                 }
             })
             .await;
-            handle.abort();
+            stop.trigger();
             assert!(
-                handle.await.is_err(),
-                "the fence task must stop when aborted"
+                timeout(wall_now(), Duration::from_secs(2), handle)
+                    .await
+                    .is_ok(),
+                "the fence task must stop cleanly when notified"
             );
             assert!(
                 advanced.is_ok(),
@@ -6487,168 +6908,111 @@ mod auth_integration_tests {
         runtime().block_on(async {
             let fixture = fixture(&["Laptop"]);
             let router = build_router(fixture.state.clone());
-            let unauthenticated_home = router
-                .clone()
-                .oneshot(request(Method::GET, "/", Body::empty()))
-                .await
-                .unwrap_or_else(|error| match error {});
-            assert_eq!(unauthenticated_home.status(), StatusCode::SEE_OTHER);
+            let unauthenticated_home = call(&router, request("GET", "/", Bytes::new())).await;
+            assert_eq!(unauthenticated_home.status, StatusCode::SEE_OTHER);
             assert_eq!(
-                unauthenticated_home
-                    .headers()
-                    .get(header::LOCATION)
-                    .and_then(|value| value.to_str().ok()),
+                unauthenticated_home.header_value("location"),
                 Some(LOGIN_PATH)
             );
-            let unauthenticated_api = router
-                .clone()
-                .oneshot(request(
-                    Method::GET,
-                    "/_termdeck/api/v1/snapshot",
-                    Body::empty(),
-                ))
-                .await
-                .unwrap_or_else(|error| match error {});
-            assert_eq!(unauthenticated_api.status(), StatusCode::UNAUTHORIZED);
-            assert!(
-                unauthenticated_api
-                    .headers()
-                    .contains_key(header::WWW_AUTHENTICATE)
-            );
-            let asset = router
-                .clone()
-                .oneshot(request(
-                    Method::GET,
-                    "/_termdeck/assets/v9/app.css",
-                    Body::empty(),
-                ))
-                .await
-                .unwrap_or_else(|error| match error {});
-            assert_eq!(asset.status(), StatusCode::OK);
-            assert_eq!(body_text(asset).await.as_bytes(), APP_CSS);
-            let terminal_asset = router
-                .clone()
-                .oneshot(request(Method::GET, TERMINAL_JS_PATH, Body::empty()))
-                .await
-                .unwrap_or_else(|error| match error {});
-            assert_eq!(terminal_asset.status(), StatusCode::OK);
+            let unauthenticated_api = call(
+                &router,
+                request("GET", "/_termdeck/api/v1/snapshot", Bytes::new()),
+            )
+            .await;
+            assert_eq!(unauthenticated_api.status, StatusCode::UNAUTHORIZED);
+            assert!(unauthenticated_api.has_header("www-authenticate"));
+            let asset = call(
+                &router,
+                request("GET", "/_termdeck/assets/v9/app.css", Bytes::new()),
+            )
+            .await;
+            assert_eq!(asset.status, StatusCode::OK);
+            assert_eq!(body_text(asset).as_bytes(), APP_CSS);
+            let terminal_asset =
+                call(&router, request("GET", TERMINAL_JS_PATH, Bytes::new())).await;
+            assert_eq!(terminal_asset.status, StatusCode::OK);
             assert_eq!(
-                terminal_asset
-                    .headers()
-                    .get(header::CACHE_CONTROL)
-                    .and_then(|value| value.to_str().ok()),
+                terminal_asset.header_value("cache-control"),
                 Some("no-store, max-age=0")
             );
-            let pairing_page = router
-                .clone()
-                .oneshot(request(Method::GET, PAIRING_PATH, Body::empty()))
-                .await
-                .unwrap_or_else(|error| match error {});
-            assert_eq!(pairing_page.status(), StatusCode::SEE_OTHER);
-            assert_eq!(
-                pairing_page
-                    .headers()
-                    .get(header::LOCATION)
-                    .and_then(|value| value.to_str().ok()),
-                Some(SETUP_PATH)
-            );
+            let pairing_page = call(&router, request("GET", PAIRING_PATH, Bytes::new())).await;
+            assert_eq!(pairing_page.status, StatusCode::SEE_OTHER);
+            assert_eq!(pairing_page.header_value("location"), Some(SETUP_PATH));
 
-            let mut missing_metadata = request(
-                Method::POST,
+            let missing_metadata = request(
+                "POST",
                 PAIRING_PATH,
-                Body::from(format!("invitation={}", fixture.invitations[0].as_str())),
-            );
-            missing_metadata.headers_mut().insert(
-                header::CONTENT_TYPE,
-                HeaderValue::from_static("application/x-www-form-urlencoded"),
-            );
-            let missing_metadata = router
-                .clone()
-                .oneshot(missing_metadata)
-                .await
-                .unwrap_or_else(|error| match error {});
-            assert_eq!(missing_metadata.status(), StatusCode::FORBIDDEN);
+                format!("invitation={}", fixture.invitations[0].as_str()),
+            )
+            .with_header("content-type", "application/x-www-form-urlencoded");
+            let missing_metadata = call(&router, missing_metadata).await;
+            assert_eq!(missing_metadata.status, StatusCode::FORBIDDEN);
 
             let cookies = pair(&router, fixture.invitations[0].as_str()).await;
-            let replay = router
-                .clone()
-                .oneshot(pairing_request(fixture.invitations[0].as_str()))
-                .await
-                .unwrap_or_else(|error| match error {});
-            assert_eq!(replay.status(), StatusCode::UNAUTHORIZED);
+            let replay = call(&router, pairing_request(fixture.invitations[0].as_str())).await;
+            assert_eq!(replay.status, StatusCode::UNAUTHORIZED);
 
-            let home = router
-                .clone()
-                .oneshot(authenticated_get("/", &cookies))
-                .await
-                .unwrap_or_else(|error| match error {});
-            assert_eq!(home.status(), StatusCode::OK);
-            let session = router
-                .clone()
-                .oneshot(authenticated_get("/_termdeck/api/v1/session", &cookies))
-                .await
-                .unwrap_or_else(|error| match error {});
-            assert_eq!(session.status(), StatusCode::OK);
-            let session_text = body_text(session).await;
+            let home = call(&router, authenticated_get("/", &cookies)).await;
+            assert_eq!(home.status, StatusCode::OK);
+            let session = call(
+                &router,
+                authenticated_get("/_termdeck/api/v1/session", &cookies),
+            )
+            .await;
+            assert_eq!(session.status, StatusCode::OK);
+            let session_text = body_text(session);
             assert!(session_text.contains("\"device_label\":\"Laptop\""));
             assert!(!session_text.contains("tds1_"));
             assert!(!session_text.contains("tdc1_"));
 
-            let missing_csrf = router
-                .clone()
-                .oneshot(unsafe_request(
-                    Method::POST,
+            let missing_csrf = call(
+                &router,
+                unsafe_request(
+                    "POST",
                     "/_termdeck/api/v1/logout",
-                    Body::empty(),
+                    Bytes::new(),
                     Some(&cookies),
                     false,
-                ))
-                .await
-                .unwrap_or_else(|error| match error {});
-            assert_eq!(missing_csrf.status(), StatusCode::FORBIDDEN);
+                ),
+            )
+            .await;
+            assert_eq!(missing_csrf.status, StatusCode::FORBIDDEN);
 
-            let mut wrong_origin = unsafe_request(
-                Method::POST,
+            let wrong_origin = unsafe_request(
+                "POST",
                 "/_termdeck/api/v1/logout",
-                Body::empty(),
+                Bytes::new(),
                 Some(&cookies),
                 true,
-            );
-            wrong_origin.headers_mut().insert(
-                header::ORIGIN,
-                HeaderValue::from_static("http://localhost:7391"),
-            );
-            let wrong_origin = router
-                .clone()
-                .oneshot(wrong_origin)
-                .await
-                .unwrap_or_else(|error| match error {});
-            assert_eq!(wrong_origin.status(), StatusCode::MISDIRECTED_REQUEST);
+            )
+            .with_header("origin", "http://localhost:7391");
+            let wrong_origin = call(&router, wrong_origin).await;
+            assert_eq!(wrong_origin.status, MISDIRECTED_REQUEST);
 
-            let logout = router
-                .clone()
-                .oneshot(unsafe_request(
-                    Method::POST,
+            let logout = call(
+                &router,
+                unsafe_request(
+                    "POST",
                     "/_termdeck/api/v1/logout",
-                    Body::empty(),
+                    Bytes::new(),
                     Some(&cookies),
                     true,
-                ))
-                .await
-                .unwrap_or_else(|error| match error {});
-            assert_eq!(logout.status(), StatusCode::OK);
+                ),
+            )
+            .await;
+            assert_eq!(logout.status, StatusCode::OK);
             assert!(
                 logout
-                    .headers()
-                    .get_all(header::SET_COOKIE)
+                    .set_cookies
                     .iter()
-                    .all(|value| value.to_str().is_ok_and(|text| text.contains("Max-Age=0")))
+                    .all(|text| text.contains("Max-Age=0"))
             );
-            let revoked = router
-                .oneshot(authenticated_get("/_termdeck/api/v1/session", &cookies))
-                .await
-                .unwrap_or_else(|error| match error {});
-            assert_eq!(revoked.status(), StatusCode::UNAUTHORIZED);
+            let revoked = call(
+                &router,
+                authenticated_get("/_termdeck/api/v1/session", &cookies),
+            )
+            .await;
+            assert_eq!(revoked.status, StatusCode::UNAUTHORIZED);
         });
     }
 
@@ -6663,58 +7027,125 @@ mod auth_integration_tests {
             let router = build_router(fixture.state.clone());
             let a = pair(&router, fixture.invitations[0].as_str()).await;
             let b = pair(&router, fixture.invitations[1].as_str()).await;
-            let key = SecretToken::generate(SecretKind::Machine).unwrap_or_else(|e| panic!("randomness: {e}"));
-            let new_key = SecretToken::generate(SecretKind::Machine).unwrap_or_else(|e| panic!("randomness: {e}"));
+            let key = SecretToken::generate(SecretKind::Machine)
+                .unwrap_or_else(|e| panic!("randomness: {e}"));
+            let new_key = SecretToken::generate(SecretKind::Machine)
+                .unwrap_or_else(|e| panic!("randomness: {e}"));
             let body = serde_json::json!({"operation":"enroll","request_id":"a".repeat(32),"credential":key.expose_secret(),"label":"Laptop A"});
             let mutation = |value: &serde_json::Value, cookie: Option<&CookieJar>, csrf: bool| {
-                let mut r = unsafe_request(Method::POST, PATH, Body::from(value.to_string()), cookie, csrf);
-                r.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json")); r
+                unsafe_request("POST", PATH, value.to_string(), cookie, csrf)
+                    .with_header("content-type", "application/json")
             };
             let identify = |cookie: &CookieJar, key: Option<&str>| {
                 let mut r = authenticated_get(CURRENT, cookie);
-                if let Some(key) = key { r.headers_mut().insert(machine_http::MACHINE_HEADER, HeaderValue::from_str(key).unwrap_or_else(|e| panic!("header: {e}"))); } r
+                if let Some(key) = key {
+                    r = r.with_header(machine_http::MACHINE_HEADER, key);
+                }
+                r
             };
-            for (cookie, csrf, status) in [(None,false,StatusCode::UNAUTHORIZED),(Some(&a),false,StatusCode::FORBIDDEN)] {
-                let r = router.clone().oneshot(mutation(&body,cookie,csrf)).await.unwrap_or_else(|e| match e {});
-                assert_eq!(r.status(),status);
+            for (cookie, csrf, status) in [
+                (None, false, StatusCode::UNAUTHORIZED),
+                (Some(&a), false, StatusCode::FORBIDDEN),
+            ] {
+                let r = call(&router, mutation(&body, cookie, csrf)).await;
+                assert_eq!(r.status, status);
             }
-            let response = router.clone().oneshot(mutation(&body,Some(&a),true)).await.unwrap_or_else(|e| match e {});
-            assert_eq!(response.status(),StatusCode::OK);
-            let text = body_text(response).await;
+            let response = call(&router, mutation(&body, Some(&a), true)).await;
+            assert_eq!(response.status, StatusCode::OK);
+            let text = body_text(response);
             assert!(!text.contains(key.expose_secret()));
-            let value: serde_json::Value = serde_json::from_str(&text).unwrap_or_else(|e| panic!("JSON: {e}"));
+            let value: serde_json::Value =
+                serde_json::from_str(&text).unwrap_or_else(|e| panic!("JSON: {e}"));
             let machine = value["machine"]["machine_id"].clone();
-            let repeated = router.clone().oneshot(mutation(&body,Some(&a),true)).await.unwrap_or_else(|e| match e {});
-            assert_eq!(repeated.status(),StatusCode::OK);
-            assert_eq!(body_text(repeated).await,text);
-            let mut conflict=body.clone(); conflict["label"]="changed".into();
-            assert_eq!(router.clone().oneshot(mutation(&conflict,Some(&a),true)).await.unwrap_or_else(|e| match e {}).status(),StatusCode::CONFLICT);
-            for cookie in [&a,&b] {
-                assert_eq!(router.clone().oneshot(identify(cookie,None)).await.unwrap_or_else(|e| match e {}).status(),StatusCode::FORBIDDEN);
+            let repeated = call(&router, mutation(&body, Some(&a), true)).await;
+            assert_eq!(repeated.status, StatusCode::OK);
+            assert_eq!(body_text(repeated), text);
+            let mut conflict = body.clone();
+            conflict["label"] = "changed".into();
+            assert_eq!(
+                call(&router, mutation(&conflict, Some(&a), true)).await.status,
+                StatusCode::CONFLICT
+            );
+            for cookie in [&a, &b] {
+                assert_eq!(
+                    call(&router, identify(cookie, None)).await.status,
+                    StatusCode::FORBIDDEN
+                );
             }
-            assert_eq!(router.clone().oneshot(identify(&a,Some(key.expose_secret()))).await.unwrap_or_else(|e| match e {}).status(),StatusCode::OK);
-            let malformed = [serde_json::json!({}),serde_json::json!({"operation":"enroll","request_id":"../x","label":"X","credential":"bad"}),
+            assert_eq!(
+                call(&router, identify(&a, Some(key.expose_secret())))
+                    .await
+                    .status,
+                StatusCode::OK
+            );
+            let malformed = [
+                serde_json::json!({}),
+                serde_json::json!({"operation":"enroll","request_id":"../x","label":"X","credential":"bad"}),
                 serde_json::json!({"operation":"enroll","request_id":"b".repeat(32),"label":"x".repeat(5000),"credential":key.expose_secret()}),
-                serde_json::json!({"operation":"enroll","request_id":"b".repeat(32),"label":"X","credential":key.expose_secret(),"server_path":"/tmp"})];
+                serde_json::json!({"operation":"enroll","request_id":"b".repeat(32),"label":"X","credential":key.expose_secret(),"server_path":"/tmp"}),
+            ];
             for bad in malformed {
-                assert_eq!(router.clone().oneshot(mutation(&bad,Some(&a),true)).await.unwrap_or_else(|e| match e {}).status(),StatusCode::BAD_REQUEST);
+                assert_eq!(
+                    call(&router, mutation(&bad, Some(&a), true)).await.status,
+                    StatusCode::BAD_REQUEST
+                );
             }
             let rename = serde_json::json!({"operation":"rename","request_id":"b".repeat(32),"machine_id":machine,"credential":key.expose_secret(),"label":"Renamed laptop"});
-            assert_eq!(router.clone().oneshot(mutation(&rename,Some(&a),true)).await.unwrap_or_else(|e| match e {}).status(),StatusCode::OK);
-            let rotate=serde_json::json!({"operation":"rotate","request_id":"c".repeat(32),"machine_id":machine,"credential":key.expose_secret(),"new_credential":new_key.expose_secret()});
-            for _ in 0..2 {assert_eq!(router.clone().oneshot(mutation(&rotate,Some(&a),true)).await.unwrap_or_else(|e| match e {}).status(),StatusCode::OK);}
-            assert_eq!(router.clone().oneshot(identify(&a,Some(key.expose_secret()))).await.unwrap_or_else(|e| match e {}).status(),StatusCode::FORBIDDEN);
-            assert_eq!(router.clone().oneshot(identify(&a,Some(new_key.expose_secret()))).await.unwrap_or_else(|e| match e {}).status(),StatusCode::OK);
-            let revoke=serde_json::json!({"operation":"revoke","request_id":"d".repeat(32),"machine_id":machine});
-            assert_eq!(router.clone().oneshot(mutation(&revoke,Some(&b),true)).await.unwrap_or_else(|e| match e {}).status(),StatusCode::OK);
-            assert_eq!(router.clone().oneshot(identify(&a,Some(new_key.expose_secret()))).await.unwrap_or_else(|e| match e {}).status(),StatusCode::FORBIDDEN);
-            assert_eq!(router.clone().oneshot(authenticated_get(SESSION_PATH,&a)).await.unwrap_or_else(|e| match e {}).status(),StatusCode::OK);
-            let machines=router.clone().oneshot(authenticated_get(PATH,&a)).await.unwrap_or_else(|e| match e {});
-            let listed: serde_json::Value=serde_json::from_str(&body_text(machines).await).unwrap_or_else(|e| panic!("JSON: {e}"));
-            assert_eq!(listed["machines"].as_array().map(Vec::len),Some(1));
-            let auth=fixture.state.auth.as_ref().unwrap_or_else(|| panic!("auth missing"));
-            auth.advance_time_fence(unix_ms()+TEST_AUTH_TTL_MS+1).unwrap_or_else(|e| panic!("time: {e}"));
-            assert_eq!(router.clone().oneshot(mutation(&body,Some(&a),true)).await.unwrap_or_else(|e| match e {}).status(),StatusCode::UNAUTHORIZED);
+            assert_eq!(
+                call(&router, mutation(&rename, Some(&a), true)).await.status,
+                StatusCode::OK
+            );
+            let rotate = serde_json::json!({"operation":"rotate","request_id":"c".repeat(32),"machine_id":machine,"credential":key.expose_secret(),"new_credential":new_key.expose_secret()});
+            for _ in 0..2 {
+                assert_eq!(
+                    call(&router, mutation(&rotate, Some(&a), true)).await.status,
+                    StatusCode::OK
+                );
+            }
+            assert_eq!(
+                call(&router, identify(&a, Some(key.expose_secret())))
+                    .await
+                    .status,
+                StatusCode::FORBIDDEN
+            );
+            assert_eq!(
+                call(&router, identify(&a, Some(new_key.expose_secret())))
+                    .await
+                    .status,
+                StatusCode::OK
+            );
+            let revoke = serde_json::json!({"operation":"revoke","request_id":"d".repeat(32),"machine_id":machine});
+            assert_eq!(
+                call(&router, mutation(&revoke, Some(&b), true)).await.status,
+                StatusCode::OK
+            );
+            assert_eq!(
+                call(&router, identify(&a, Some(new_key.expose_secret())))
+                    .await
+                    .status,
+                StatusCode::FORBIDDEN
+            );
+            assert_eq!(
+                call(&router, authenticated_get(SESSION_PATH, &a))
+                    .await
+                    .status,
+                StatusCode::OK
+            );
+            let machines = call(&router, authenticated_get(PATH, &a)).await;
+            let listed: serde_json::Value = serde_json::from_str(&body_text(machines))
+                .unwrap_or_else(|e| panic!("JSON: {e}"));
+            assert_eq!(listed["machines"].as_array().map(Vec::len), Some(1));
+            let auth = fixture
+                .state
+                .auth
+                .as_ref()
+                .unwrap_or_else(|| panic!("auth missing"));
+            auth.advance_time_fence(unix_ms() + TEST_AUTH_TTL_MS + 1)
+                .unwrap_or_else(|e| panic!("time: {e}"));
+            assert_eq!(
+                call(&router, mutation(&body, Some(&a), true)).await.status,
+                StatusCode::UNAUTHORIZED
+            );
         });
     }
 
@@ -6722,8 +7153,6 @@ mod auth_integration_tests {
     fn machine_http_denials_are_independent_and_expiry_preserves_enrollment() {
         runtime().block_on(async {
             use super::machine_http;
-            use axum::Extension;
-            use axum::extract::State;
             use termdeck_web_auth::{SecretKind, SecretToken};
 
             const MACHINES: &str = "/_termdeck/api/v1/machines";
@@ -6757,30 +7186,27 @@ mod auth_integration_tests {
             ] {
                 let mut request = json_post(MACHINES, &enroll, cookies, None);
                 if !csrf {
-                    request.headers_mut().remove(CSRF_HEADER_NAME);
+                    request.headers.remove(CSRF_HEADER_NAME);
                 }
-                assert_error(call(&router, request).await, status, message).await;
+                assert_error(call(&router, request).await, status, message);
             }
             let empty = expect_json(
                 call(&router, authenticated_get(MACHINES, &owner)).await,
                 StatusCode::OK,
-            )
-            .await;
+            );
             assert_eq!(empty["machines"], serde_json::json!([]));
 
             let mut malformed = json_post(MACHINES, &enroll, &owner, None);
-            *malformed.body_mut() = Body::from("{");
+            malformed.body = Bytes::from_static(b"{");
             assert_error(
                 call(&router, malformed).await,
                 StatusCode::BAD_REQUEST,
                 "invalid machine request",
-            )
-            .await;
+            );
             let enrolled = expect_json(
                 call(&router, json_post(MACHINES, &enroll, &owner, None)).await,
                 StatusCode::OK,
-            )
-            .await;
+            );
             assert!(!enrolled.to_string().contains(key.expose_secret()));
             let rename = serde_json::json!({
                 "operation":"rename", "request_id":"b".repeat(32),
@@ -6788,40 +7214,32 @@ mod auth_integration_tests {
                 "credential":key.expose_secret(), "label":"Still enrolled",
             });
             let current = |cookies: &CookieJar| {
-                let mut request = authenticated_get(CURRENT, cookies);
-                request.headers_mut().insert(
-                    machine_http::MACHINE_HEADER,
-                    HeaderValue::from_str(key.expose_secret())
-                        .unwrap_or_else(|error| panic!("invalid fixture key header: {error}")),
-                );
-                request
+                authenticated_get(CURRENT, cookies)
+                    .with_header(machine_http::MACHINE_HEADER, key.expose_secret())
             };
             for request in [authenticated_get(MACHINES, &anonymous), current(&anonymous)] {
                 assert_error(
                     call(&router, request).await,
                     StatusCode::UNAUTHORIZED,
                     "authentication-required",
-                )
-                .await;
+                );
             }
             assert_error(
                 call(&router, authenticated_get(CURRENT, &owner)).await,
                 StatusCode::FORBIDDEN,
                 "machine authorization failed",
-            )
-            .await;
-            expect_json(call(&router, current(&owner)).await, StatusCode::OK).await;
+            );
+            expect_json(call(&router, current(&owner)).await, StatusCode::OK);
             expect_json(
                 call(&router, json_post(MACHINES, &rename, &owner, None)).await,
                 StatusCode::OK,
-            )
-            .await;
+            );
             let context = fixture
                 .state
                 .auth
                 .as_ref()
                 .unwrap_or_else(|| panic!("fixture authentication missing"))
-                .authenticate(current(&owner).headers(), unix_ms())
+                .authenticate(&HeaderMap::from_web_request(&current(&owner)), unix_ms())
                 .unwrap_or_else(|error| panic!("could not capture live fixture context: {error}"));
             expire_sessions(&fixture);
             for request in [
@@ -6833,24 +7251,19 @@ mod auth_integration_tests {
                     call(&router, request).await,
                     StatusCode::UNAUTHORIZED,
                     "authentication-required",
-                )
-                .await;
+                );
             }
             // Exercise expiry after middleware has already captured a valid context.
-            let list = machine_http::list(
-                State(fixture.state.clone()),
-                Some(Extension(context.clone())),
-            )
-            .await;
+            let list = machine_http::list(fixture.state.clone(), Some(context.clone())).await;
             let identify = machine_http::current(
-                State(fixture.state.clone()),
-                Some(Extension(context.clone())),
-                current(&owner).headers().clone(),
+                fixture.state.clone(),
+                Some(context.clone()),
+                HeaderMap::from_web_request(&current(&owner)),
             )
             .await;
             let mutation = machine_http::mutate(
-                State(fixture.state.clone()),
-                Some(Extension(context)),
+                fixture.state.clone(),
+                Some(context),
                 json_post(MACHINES, &rename, &owner, None),
             )
             .await;
@@ -6859,11 +7272,10 @@ mod auth_integration_tests {
                     response,
                     StatusCode::UNAUTHORIZED,
                     "authentication-required",
-                )
-                .await;
+                );
             }
             let fresh = fresh_login(&fixture, &router).await;
-            let retained = expect_json(call(&router, current(&fresh)).await, StatusCode::OK).await;
+            let retained = expect_json(call(&router, current(&fresh)).await, StatusCode::OK);
             assert_eq!(
                 retained["machine"]["machine_id"],
                 enrolled["machine"]["machine_id"]
@@ -6871,8 +7283,7 @@ mod auth_integration_tests {
             expect_json(
                 call(&router, json_post(MACHINES, &rename, &fresh, None)).await,
                 StatusCode::OK,
-            )
-            .await;
+            );
         });
     }
 
@@ -6880,8 +7291,6 @@ mod auth_integration_tests {
     #[test]
     fn staging_http_denials_are_independent_and_never_invoke_the_bridge() {
         runtime().block_on(async {
-            use axum::Extension;
-            use axum::extract::State;
             use termdeck_web_auth::{SecretKind, SecretToken};
 
             const STAGING: &str = "/_termdeck/api/v1/client-files";
@@ -6914,46 +7323,77 @@ mod auth_integration_tests {
                 "credential":key.expose_secret(), "label":"Staging controls",
             });
             expect_json(
-                call(&router, json_post("/_termdeck/api/v1/machines", &enroll, &owner, None)).await,
+                call(
+                    &router,
+                    json_post("/_termdeck/api/v1/machines", &enroll, &owner, None),
+                )
+                .await,
                 StatusCode::OK,
-            )
-            .await;
+            );
             let list = serde_json::json!({"operation":"list"});
             for (cookies, csrf, status, message) in [
-                (&anonymous, true, StatusCode::UNAUTHORIZED, "authentication-required"),
+                (
+                    &anonymous,
+                    true,
+                    StatusCode::UNAUTHORIZED,
+                    "authentication-required",
+                ),
                 (&owner, false, StatusCode::FORBIDDEN, "request-forbidden"),
-                (&wrong_binding, true, StatusCode::FORBIDDEN, "request-forbidden"),
+                (
+                    &wrong_binding,
+                    true,
+                    StatusCode::FORBIDDEN,
+                    "request-forbidden",
+                ),
             ] {
                 let mut request = json_post(STAGING, &list, cookies, Some(key.expose_secret()));
                 if !csrf {
-                    request.headers_mut().remove(CSRF_HEADER_NAME);
+                    request.headers.remove(CSRF_HEADER_NAME);
                 }
-                assert_error(call(&router, request).await, status, message).await;
+                assert_error(call(&router, request).await, status, message);
             }
             let mut malformed = json_post(STAGING, &list, &owner, Some(key.expose_secret()));
-            *malformed.body_mut() = Body::from("{");
-            assert_error(call(&router, malformed).await, StatusCode::BAD_REQUEST, "invalid JSON").await;
-            let mut wrong_type = json_post(STAGING, &list, &owner, Some(key.expose_secret()));
-            wrong_type.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain"));
-            assert_error(call(&router, wrong_type).await, StatusCode::BAD_REQUEST, "JSON required").await;
+            malformed.body = Bytes::from_static(b"{");
             assert_error(
-                call(&router, json_post(STAGING, &serde_json::json!({"operation":"resolve"}), &owner, Some(key.expose_secret()))).await,
+                call(&router, malformed).await,
+                StatusCode::BAD_REQUEST,
+                "invalid JSON",
+            );
+            let wrong_type = json_post(STAGING, &list, &owner, Some(key.expose_secret()))
+                .with_header("content-type", "text/plain");
+            assert_error(
+                call(&router, wrong_type).await,
+                StatusCode::BAD_REQUEST,
+                "JSON required",
+            );
+            assert_error(
+                call(
+                    &router,
+                    json_post(
+                        STAGING,
+                        &serde_json::json!({"operation":"resolve"}),
+                        &owner,
+                        Some(key.expose_secret()),
+                    ),
+                )
+                .await,
                 StatusCode::BAD_REQUEST,
                 "invalid operation",
-            )
-            .await;
+            );
             assert_error(
                 call(&router, json_post(STAGING, &list, &owner, None)).await,
                 StatusCode::FORBIDDEN,
                 "machine authorization failed",
-            )
-            .await;
+            );
             assert!(!calls.exists(), "a denied request reached the staging bridge");
             expect_json(
-                call(&router, json_post(STAGING, &list, &owner, Some(key.expose_secret()))).await,
+                call(
+                    &router,
+                    json_post(STAGING, &list, &owner, Some(key.expose_secret())),
+                )
+                .await,
                 StatusCode::OK,
-            )
-            .await;
+            );
             let recorded = fs::read_to_string(&envelope)
                 .unwrap_or_else(|error| panic!("could not read staging envelope: {error}"));
             assert!(!recorded.contains(key.expose_secret()));
@@ -6962,30 +7402,51 @@ mod auth_integration_tests {
                 .auth
                 .as_ref()
                 .unwrap_or_else(|| panic!("fixture authentication missing"))
-                .authenticate(json_post(STAGING, &list, &owner, Some(key.expose_secret())).headers(), unix_ms())
+                .authenticate(
+                    &HeaderMap::from_web_request(&json_post(
+                        STAGING,
+                        &list,
+                        &owner,
+                        Some(key.expose_secret()),
+                    )),
+                    unix_ms(),
+                )
                 .unwrap_or_else(|error| panic!("could not capture staging session: {error}"));
             expire_sessions(&fixture);
             assert_error(
-                call(&router, json_post(STAGING, &list, &owner, Some(key.expose_secret()))).await,
+                call(
+                    &router,
+                    json_post(STAGING, &list, &owner, Some(key.expose_secret())),
+                )
+                .await,
                 StatusCode::UNAUTHORIZED,
                 "authentication-required",
-            )
-            .await;
+            );
             let revalidated = super::staging_http::operate(
-                State(fixture.state.clone()),
-                Some(Extension(context)),
+                fixture.state.clone(),
+                Some(context),
                 json_post(STAGING, &list, &owner, Some(key.expose_secret())),
             )
             .await;
-            assert_error(revalidated, StatusCode::UNAUTHORIZED, "authentication-required").await;
+            assert_error(
+                revalidated,
+                StatusCode::UNAUTHORIZED,
+                "authentication-required",
+            );
             assert_eq!(fs::read_to_string(&calls).unwrap_or_default(), "called\n");
             let fresh = fresh_login(&fixture, &router).await;
             expect_json(
-                call(&router, json_post(STAGING, &list, &fresh, Some(key.expose_secret()))).await,
+                call(
+                    &router,
+                    json_post(STAGING, &list, &fresh, Some(key.expose_secret())),
+                )
+                .await,
                 StatusCode::OK,
-            )
-            .await;
-            assert_eq!(fs::read_to_string(&calls).unwrap_or_default(), "called\ncalled\n");
+            );
+            assert_eq!(
+                fs::read_to_string(&calls).unwrap_or_default(),
+                "called\ncalled\n"
+            );
 
             // Explicit server directories use the same enrolled-machine
             // bridge as saved choices, including its independent auth gates.
@@ -6995,24 +7456,47 @@ mod auth_integration_tests {
                 "workspace_path":"/server/project with spaces", "policy_revision":"unconfigured",
                 "name":"Directory", "runtime":"shell", "tabs":["One"], "attachments":[],
             });
-            let mut no_csrf = json_post(MANAGEMENT, &directory_launch, &fresh, Some(key.expose_secret()));
-            no_csrf.headers_mut().remove(CSRF_HEADER_NAME);
-            assert_error(call(&router, no_csrf).await, StatusCode::FORBIDDEN, "request-forbidden").await;
+            let mut no_csrf =
+                json_post(MANAGEMENT, &directory_launch, &fresh, Some(key.expose_secret()));
+            no_csrf.headers.remove(CSRF_HEADER_NAME);
+            assert_error(
+                call(&router, no_csrf).await,
+                StatusCode::FORBIDDEN,
+                "request-forbidden",
+            );
             assert_error(
                 call(&router, json_post(MANAGEMENT, &directory_launch, &fresh, None)).await,
-                StatusCode::FORBIDDEN, "machine authorization failed",
-            ).await;
-            assert_eq!(fs::read_to_string(&calls).unwrap_or_default(), "called\ncalled\n");
+                StatusCode::FORBIDDEN,
+                "machine authorization failed",
+            );
+            assert_eq!(
+                fs::read_to_string(&calls).unwrap_or_default(),
+                "called\ncalled\n"
+            );
             expect_json(
-                call(&router, json_post(MANAGEMENT, &directory_launch, &fresh, Some(key.expose_secret()))).await,
+                call(
+                    &router,
+                    json_post(
+                        MANAGEMENT,
+                        &directory_launch,
+                        &fresh,
+                        Some(key.expose_secret()),
+                    ),
+                )
+                .await,
                 StatusCode::OK,
-            ).await;
-            let recorded: serde_json::Value = serde_json::from_str(&fs::read_to_string(&envelope)
-                .unwrap_or_else(|error| panic!("could not read directory envelope: {error}")))
-                .unwrap_or_else(|error| panic!("invalid directory envelope: {error}"));
+            );
+            let recorded: serde_json::Value = serde_json::from_str(
+                &fs::read_to_string(&envelope)
+                    .unwrap_or_else(|error| panic!("could not read directory envelope: {error}")),
+            )
+            .unwrap_or_else(|error| panic!("invalid directory envelope: {error}"));
             assert_eq!(recorded["request"], directory_launch);
             assert!(recorded["actor"]["machine_id"].as_str().is_some());
-            assert_eq!(fs::read_to_string(&calls).unwrap_or_default(), "called\ncalled\ncalled\n");
+            assert_eq!(
+                fs::read_to_string(&calls).unwrap_or_default(),
+                "called\ncalled\ncalled\n"
+            );
         });
     }
 
@@ -7034,7 +7518,7 @@ mod auth_integration_tests {
                 .unwrap_or_else(|| panic!("fixture authentication missing"));
             let target = auth
                 .authenticate(
-                    authenticated_get(SESSION_PATH, &selected).headers(),
+                    &HeaderMap::from_web_request(&authenticated_get(SESSION_PATH, &selected)),
                     unix_ms(),
                 )
                 .unwrap_or_else(|error| panic!("could not identify selected device: {error}"));
@@ -7044,13 +7528,11 @@ mod auth_integration_tests {
                 call(&router, authenticated_get(DEVICES, &anonymous)).await,
                 StatusCode::UNAUTHORIZED,
                 "authentication-required",
-            )
-            .await;
+            );
             expect_json(
                 call(&router, authenticated_get(DEVICES, &owner)).await,
                 StatusCode::OK,
-            )
-            .await;
+            );
             for (cookies, csrf, status, message) in [
                 (
                     &anonymous,
@@ -7068,14 +7550,13 @@ mod auth_integration_tests {
             ] {
                 let mut request = json_post(&revoke, &body, cookies, None);
                 if !csrf {
-                    request.headers_mut().remove(CSRF_HEADER_NAME);
+                    request.headers.remove(CSRF_HEADER_NAME);
                 }
-                assert_error(call(&router, request).await, status, message).await;
+                assert_error(call(&router, request).await, status, message);
                 expect_json(
                     call(&router, authenticated_get(SESSION_PATH, &selected)).await,
                     StatusCode::OK,
-                )
-                .await;
+                );
             }
             // The selected target is still present and unrevoked when the
             // requesting login expires; malformed IDs cannot mask this denial.
@@ -7088,8 +7569,7 @@ mod auth_integration_tests {
                     call(&router, request).await,
                     StatusCode::UNAUTHORIZED,
                     "authentication-required",
-                )
-                .await;
+                );
             }
             let records = auth
                 .devices()
@@ -7131,7 +7611,7 @@ mod auth_integration_tests {
                     kind,
                     "private runtime fixture path",
                 ));
-                let value = expect_json(super::terminal_error_response(error), status).await;
+                let value = expect_json(super::terminal_error_response(error), status);
                 assert_eq!(value, serde_json::json!({"error":message}));
             }
         });
@@ -7146,34 +7626,81 @@ mod auth_integration_tests {
                 .unwrap_or_else(|error| panic!("journal fixture: {error}"));
             // Use shared async writer to exercise the durable publication path.
             let journal = Arc::new(std::sync::Mutex::new(journal));
-            super::output_journal::append(&journal, b"saved private output", Some((80,24))).await
+            super::output_journal::append(&journal, b"saved private output", Some((80, 24)))
+                .await
                 .unwrap_or_else(|error| panic!("journal commit: {error}"));
-            fixture.state.terminal = Some(Arc::new(super::TerminalService::new(
-                id(OwnerId::new("owner-test")), PathBuf::from("/absent-tmux"), Duration::from_millis(10))
-                .unwrap_or_else(|error| panic!("terminal fixture: {error}")).with_output_journal(root)));
+            fixture.state.terminal = Some(Arc::new(
+                super::TerminalService::new(
+                    id(OwnerId::new("owner-test")),
+                    PathBuf::from("/absent-tmux"),
+                    Duration::from_millis(10),
+                )
+                .unwrap_or_else(|error| panic!("terminal fixture: {error}"))
+                .with_output_journal(root),
+            ));
             // This saved pane has no live tmux target at all.
             let window_id = id(WindowId::new("window-random"));
-            let pane = PaneSnapshot::new(id(PaneId::new("pane-one")), Some(id(SessionId::new("session-one"))),
-                "Missing app", "/tmp", PaneStatus::Missing, None, None)
-                .unwrap_or_else(|error| panic!("missing pane fixture: {error}"));
-            let window = WindowSnapshot::new(window_id.clone(), "Random",
-                WindowRoute::restored(window_id, "random").unwrap_or_else(|error| panic!("route: {error}")), vec![pane], None)
-                .unwrap_or_else(|error| panic!("window: {error}"));
-            let snapshot = HostSnapshot::new(id(HostId::new("host-test")),id(OwnerId::new("owner-test")),2,unix_ms(),vec![window])
-                .unwrap_or_else(|error| panic!("snapshot: {error}"));
-            fixture.state.cache.publish(RenderedSnapshot::new(snapshot, None).unwrap_or_else(|error| panic!("render: {error}")))
+            let pane = PaneSnapshot::new(
+                id(PaneId::new("pane-one")),
+                Some(id(SessionId::new("session-one"))),
+                "Missing app",
+                "/tmp",
+                PaneStatus::Missing,
+                None,
+                None,
+            )
+            .unwrap_or_else(|error| panic!("missing pane fixture: {error}"));
+            let window = WindowSnapshot::new(
+                window_id.clone(),
+                "Random",
+                WindowRoute::restored(window_id, "random")
+                    .unwrap_or_else(|error| panic!("route: {error}")),
+                vec![pane],
+                None,
+            )
+            .unwrap_or_else(|error| panic!("window: {error}"));
+            let snapshot = HostSnapshot::new(
+                id(HostId::new("host-test")),
+                id(OwnerId::new("owner-test")),
+                2,
+                unix_ms(),
+                vec![window],
+            )
+            .unwrap_or_else(|error| panic!("snapshot: {error}"));
+            fixture
+                .state
+                .cache
+                .publish(
+                    RenderedSnapshot::new(snapshot, None)
+                        .unwrap_or_else(|error| panic!("render: {error}")),
+                )
                 .unwrap_or_else(|error| panic!("publish: {error}"));
             let router = build_router(fixture.state.clone());
             let path = "/_termdeck/api/v1/windows/random/panes/pane-one/recording";
-            assert_error(call(&router, request(Method::GET,path,Body::empty())).await,
-                StatusCode::UNAUTHORIZED,"authentication-required").await;
+            assert_error(
+                call(&router, request("GET", path, Bytes::new())).await,
+                StatusCode::UNAUTHORIZED,
+                "authentication-required",
+            );
             let cookies = pair(&router, fixture.invitations[0].as_str()).await;
-            let mut req = request(Method::GET,path,Body::empty()); req.headers_mut().insert(header::COOKIE,cookies.header.clone());
-            let value = expect_json(call(&router,req).await,StatusCode::OK).await;
-            assert_eq!(value["events"][0]["data_hex"],"73617665642070726976617465206f7574707574");
-            let mut req = request(Method::GET,"/_termdeck/api/v1/windows/random/panes/other-tab/recording",Body::empty());
-            req.headers_mut().insert(header::COOKIE,cookies.header);
-            assert_error(call(&router,req).await,StatusCode::NOT_FOUND,"pane-not-found").await;
+            let req =
+                request("GET", path, Bytes::new()).with_header("cookie", cookies.header.as_str());
+            let value = expect_json(call(&router, req).await, StatusCode::OK);
+            assert_eq!(
+                value["events"][0]["data_hex"],
+                "73617665642070726976617465206f7574707574"
+            );
+            let req = request(
+                "GET",
+                "/_termdeck/api/v1/windows/random/panes/other-tab/recording",
+                Bytes::new(),
+            )
+            .with_header("cookie", cookies.header.as_str());
+            assert_error(
+                call(&router, req).await,
+                StatusCode::NOT_FOUND,
+                "pane-not-found",
+            );
         });
     }
 
@@ -7196,111 +7723,88 @@ mod auth_integration_tests {
             let png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDRsample-png-payload";
 
             // Unauthenticated rejected.
-            let unauth = unsafe_request(Method::POST, path, Body::from(png.as_slice()), None, false);
-            assert_eq!(call(&router, unauth).await.status(), StatusCode::UNAUTHORIZED);
+            let unauth = unsafe_request("POST", path, png.as_slice(), None, false);
+            assert_eq!(call(&router, unauth).await.status, StatusCode::UNAUTHORIZED);
 
             let controller = pair(&router, fixture.invitations[0].as_str()).await;
             let viewer = pair(&router, fixture.invitations[1].as_str()).await;
 
             // Missing CSRF rejected.
-            let no_csrf = unsafe_request(
-                Method::POST,
-                path,
-                Body::from(png.as_slice()),
-                Some(&controller),
-                false,
-            );
-            assert_eq!(call(&router, no_csrf).await.status(), StatusCode::FORBIDDEN);
+            let no_csrf = unsafe_request("POST", path, png.as_slice(), Some(&controller), false);
+            assert_eq!(call(&router, no_csrf).await.status, StatusCode::FORBIDDEN);
 
             // Non-controller rejected (409 Conflict).
-            let not_ctrl = unsafe_request(
-                Method::POST,
-                path,
-                Body::from(png.as_slice()),
-                Some(&controller),
-                true,
+            let not_ctrl = unsafe_request("POST", path, png.as_slice(), Some(&controller), true);
+            assert_error(
+                call(&router, not_ctrl).await,
+                StatusCode::CONFLICT,
+                "not-controller",
             );
-            assert_error(call(&router, not_ctrl).await, StatusCode::CONFLICT, "not-controller").await;
 
             // Acquire control for controller device.
-            let mut acq = unsafe_request(
-                Method::POST,
+            let acq = unsafe_request(
+                "POST",
                 "/_termdeck/api/v1/windows/random/panes/pane-one/control",
-                Body::from(r#"{"takeover":true}"#),
+                r#"{"takeover":true}"#,
                 Some(&controller),
                 true,
-            );
-            acq.headers_mut().insert(
-                header::CONTENT_TYPE,
-                HeaderValue::from_static("application/json"),
-            );
-            assert_eq!(call(&router, acq).await.status(), StatusCode::OK);
+            )
+            .with_header("content-type", "application/json");
+            assert_eq!(call(&router, acq).await.status, StatusCode::OK);
 
             // Passive viewer still rejected (409 Conflict).
-            let viewer_post = unsafe_request(
-                Method::POST,
-                path,
-                Body::from(png.as_slice()),
-                Some(&viewer),
-                true,
+            let viewer_post = unsafe_request("POST", path, png.as_slice(), Some(&viewer), true);
+            assert_error(
+                call(&router, viewer_post).await,
+                StatusCode::CONFLICT,
+                "not-controller",
             );
-            assert_error(call(&router, viewer_post).await, StatusCode::CONFLICT, "not-controller").await;
 
             // Invalid magic bytes rejected (400).
-            let bad = unsafe_request(
-                Method::POST,
-                path,
-                Body::from(&b"NOT_AN_IMAGE"[..]),
-                Some(&controller),
-                true,
-            );
+            let bad = unsafe_request("POST", path, &b"NOT_AN_IMAGE"[..], Some(&controller), true);
             assert_error(
                 call(&router, bad).await,
                 StatusCode::BAD_REQUEST,
                 "unsupported-image-format",
-            )
-            .await;
+            );
 
             // Oversized single chunk (>1 MiB) rejected (413).
-            let mut oversized = vec![0x42_u8; super::clipboard_image::MAX_CLIPBOARD_IMAGE_CHUNK_BYTES + 1];
+            let mut oversized =
+                vec![0x42_u8; super::clipboard_image::MAX_CLIPBOARD_IMAGE_CHUNK_BYTES + 1];
             oversized[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
-            let too_big = unsafe_request(
-                Method::POST,
-                path,
-                Body::from(oversized),
-                Some(&controller),
-                true,
+            let too_big = unsafe_request("POST", path, oversized, Some(&controller), true);
+            assert_eq!(
+                call(&router, too_big).await.status,
+                StatusCode::PAYLOAD_TOO_LARGE
             );
-            assert_eq!(call(&router, too_big).await.status(), StatusCode::PAYLOAD_TOO_LARGE);
 
             // Valid single-shot PNG upload succeeds with 0600 file on disk + forwarded prefix works.
-            let mut ok_req = unsafe_request(
-                Method::POST,
-                path,
-                Body::from(png.as_slice()),
-                Some(&controller),
-                true,
-            );
-            ok_req
-                .headers_mut()
-                .insert("x-forwarded-prefix", HeaderValue::from_static("/t1000"));
-            ok_req
-                .headers_mut()
-                .insert("x-forwarded-proto", HeaderValue::from_static("https"));
-            ok_req
-                .headers_mut()
-                .insert("x-forwarded-host", HeaderValue::from_static("maxchat.semiotech.org"));
-            let ok_json = expect_json(call(&router, ok_req).await, StatusCode::OK).await;
+            let ok_req = unsafe_request("POST", path, png.as_slice(), Some(&controller), true)
+                .with_header("x-forwarded-prefix", "/t1000")
+                .with_header("x-forwarded-proto", "https")
+                .with_header("x-forwarded-host", "maxchat.semiotech.org");
+            let ok_json = expect_json(call(&router, ok_req).await, StatusCode::OK);
             assert_eq!(ok_json["ok"], true);
             assert_eq!(ok_json["media_type"], "image/png");
-            let saved_path = PathBuf::from(ok_json["path"].as_str().unwrap());
+            let saved_path = PathBuf::from(
+                ok_json["path"]
+                    .as_str()
+                    .unwrap_or_else(|| panic!("missing saved path")),
+            );
             assert!(saved_path.starts_with(&clip_root));
-            assert_eq!(fs::read(&saved_path).unwrap(), png);
+            assert_eq!(
+                fs::read(&saved_path).unwrap_or_else(|error| panic!("read saved png: {error}")),
+                png
+            );
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
                 assert_eq!(
-                    fs::metadata(&saved_path).unwrap().permissions().mode() & 0o777,
+                    fs::metadata(&saved_path)
+                        .unwrap_or_else(|error| panic!("metadata saved png: {error}"))
+                        .permissions()
+                        .mode()
+                        & 0o777,
                     0o600
                 );
             }
@@ -7309,34 +7813,41 @@ mod auth_integration_tests {
             let mut big_png = vec![0x7a_u8; 1_250_000];
             big_png[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
             let upload_id = "00112233445566778899aabbccddeeff";
-            let mut c1 = unsafe_request(
-                Method::POST,
+            let c1 = unsafe_request(
+                "POST",
                 path,
-                Body::from(big_png[..1_000_000].to_vec()),
+                big_png[..1_000_000].to_vec(),
                 Some(&controller),
                 true,
-            );
-            c1.headers_mut().insert("x-termdeck-upload-id", HeaderValue::from_static(upload_id));
-            c1.headers_mut().insert("x-termdeck-upload-offset", HeaderValue::from_static("0"));
-            c1.headers_mut().insert("x-termdeck-upload-final", HeaderValue::from_static("0"));
-            let r1 = expect_json(call(&router, c1).await, StatusCode::OK).await;
+            )
+            .with_header("x-termdeck-upload-id", upload_id)
+            .with_header("x-termdeck-upload-offset", "0")
+            .with_header("x-termdeck-upload-final", "0");
+            let r1 = expect_json(call(&router, c1).await, StatusCode::OK);
             assert_eq!(r1["received"], 1_000_000);
 
-            let mut c2 = unsafe_request(
-                Method::POST,
+            let c2 = unsafe_request(
+                "POST",
                 path,
-                Body::from(big_png[1_000_000..].to_vec()),
+                big_png[1_000_000..].to_vec(),
                 Some(&controller),
                 true,
-            );
-            c2.headers_mut().insert("x-termdeck-upload-id", HeaderValue::from_static(upload_id));
-            c2.headers_mut().insert("x-termdeck-upload-offset", HeaderValue::from_static("1000000"));
-            c2.headers_mut().insert("x-termdeck-upload-final", HeaderValue::from_static("1"));
-            let r2 = expect_json(call(&router, c2).await, StatusCode::OK).await;
+            )
+            .with_header("x-termdeck-upload-id", upload_id)
+            .with_header("x-termdeck-upload-offset", "1000000")
+            .with_header("x-termdeck-upload-final", "1");
+            let r2 = expect_json(call(&router, c2).await, StatusCode::OK);
             assert_eq!(r2["ok"], true);
             assert_eq!(r2["bytes"], 1_250_000);
-            let big_path = PathBuf::from(r2["path"].as_str().unwrap());
-            assert_eq!(fs::read(&big_path).unwrap(), big_png);
+            let big_path = PathBuf::from(
+                r2["path"]
+                    .as_str()
+                    .unwrap_or_else(|| panic!("missing chunked path")),
+            );
+            assert_eq!(
+                fs::read(&big_path).unwrap_or_else(|error| panic!("read chunked png: {error}")),
+                big_png
+            );
         });
     }
 
@@ -7411,28 +7922,42 @@ mod auth_integration_tests {
             let router = build_router(fixture.state.clone());
             let cookies = pair(&router, fixture.invitations[0].as_str()).await;
             let saved = expect_json(
-                call(&router, authenticated_get("/_termdeck/api/v1/snapshot", &cookies)).await,
+                call(
+                    &router,
+                    authenticated_get("/_termdeck/api/v1/snapshot", &cookies),
+                )
+                .await,
                 StatusCode::OK,
-            )
-            .await;
+            );
             assert!(saved.to_string().contains("pane-one"));
             const PANE: &str = "/_termdeck/api/v1/windows/random/panes/pane-one";
             for operation in ["capture", "input/text", "input/key"] {
                 let mut state = fixture.state.clone();
-                state.terminal = Some(Arc::new(super::TerminalService::new(
-                    id(OwnerId::new("owner-test")),
-                    root.join("tmux-fixture"),
-                    Duration::from_secs(2),
-                ).unwrap_or_else(|error| panic!("could not create terminal fixture: {error}"))));
+                state.terminal = Some(Arc::new(
+                    super::TerminalService::new(
+                        id(OwnerId::new("owner-test")),
+                        root.join("tmux-fixture"),
+                        Duration::from_secs(2),
+                    )
+                    .unwrap_or_else(|error| panic!("could not create terminal fixture: {error}")),
+                ));
                 let router = build_router(state);
                 let request = if operation == "capture" {
                     authenticated_get(&format!("{PANE}/capture"), &cookies)
                 } else {
                     let control = expect_json(
-                        call(&router, json_post(&format!("{PANE}/control"), &serde_json::json!({}), &cookies, None)).await,
+                        call(
+                            &router,
+                            json_post(
+                                &format!("{PANE}/control"),
+                                &serde_json::json!({}),
+                                &cookies,
+                                None,
+                            ),
+                        )
+                        .await,
                         StatusCode::OK,
-                    )
-                    .await;
+                    );
                     let body = if operation == "input/text" {
                         serde_json::json!({"sequence":control["next_sequence"], "text":"fixture input"})
                     } else {
@@ -7440,12 +7965,19 @@ mod auth_integration_tests {
                     };
                     json_post(&format!("{PANE}/{operation}"), &body, &cookies, None)
                 };
-                assert_error(call(&router, request).await, StatusCode::SERVICE_UNAVAILABLE, "tmux-unavailable").await;
+                assert_error(
+                    call(&router, request).await,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "tmux-unavailable",
+                );
                 let preserved = expect_json(
-                    call(&router, authenticated_get("/_termdeck/api/v1/snapshot", &cookies)).await,
+                    call(
+                        &router,
+                        authenticated_get("/_termdeck/api/v1/snapshot", &cookies),
+                    )
+                    .await,
                     StatusCode::OK,
-                )
-                .await;
+                );
                 assert_eq!(preserved, saved);
                 assert!(!root.join("tmux-fixture.called").exists());
             }
@@ -7461,15 +7993,14 @@ mod auth_integration_tests {
             let router = build_router(fixture.state.clone());
             let laptop = pair(&router, fixture.invitations[0].as_str()).await;
             let phone = pair(&router, fixture.invitations[1].as_str()).await;
-            let devices = router
-                .clone()
-                .oneshot(authenticated_get("/_termdeck/api/v1/devices", &laptop))
-                .await
-                .unwrap_or_else(|error| match error {});
-            assert_eq!(devices.status(), StatusCode::OK);
-            let payload: serde_json::Value =
-                serde_json::from_str(body_text(devices).await.as_str())
-                    .unwrap_or_else(|error| panic!("invalid devices JSON: {error}"));
+            let devices = call(
+                &router,
+                authenticated_get("/_termdeck/api/v1/devices", &laptop),
+            )
+            .await;
+            assert_eq!(devices.status, StatusCode::OK);
+            let payload: serde_json::Value = serde_json::from_str(body_text(devices).as_str())
+                .unwrap_or_else(|error| panic!("invalid devices JSON: {error}"));
             let entries = payload["devices"]
                 .as_array()
                 .unwrap_or_else(|| panic!("devices JSON is not an array"));
@@ -7486,56 +8017,50 @@ mod auth_integration_tests {
                 .unwrap_or_else(|| panic!("missing phone device"));
             assert_ne!(current_id, phone_id);
 
-            let revoke_phone = router
-                .clone()
-                .oneshot(unsafe_request(
-                    Method::POST,
+            let revoke_phone = call(
+                &router,
+                unsafe_request(
+                    "POST",
                     format!("/_termdeck/api/v1/devices/{phone_id}/revoke").as_str(),
-                    Body::empty(),
+                    Bytes::new(),
                     Some(&laptop),
                     true,
-                ))
-                .await
-                .unwrap_or_else(|error| match error {});
-            assert_eq!(revoke_phone.status(), StatusCode::OK);
-            let phone_session = router
-                .clone()
-                .oneshot(authenticated_get("/_termdeck/api/v1/session", &phone))
-                .await
-                .unwrap_or_else(|error| match error {});
-            assert_eq!(phone_session.status(), StatusCode::UNAUTHORIZED);
-            let laptop_session = router
-                .clone()
-                .oneshot(authenticated_get("/_termdeck/api/v1/session", &laptop))
-                .await
-                .unwrap_or_else(|error| match error {});
-            assert_eq!(laptop_session.status(), StatusCode::OK);
+                ),
+            )
+            .await;
+            assert_eq!(revoke_phone.status, StatusCode::OK);
+            let phone_session = call(
+                &router,
+                authenticated_get("/_termdeck/api/v1/session", &phone),
+            )
+            .await;
+            assert_eq!(phone_session.status, StatusCode::UNAUTHORIZED);
+            let laptop_session = call(
+                &router,
+                authenticated_get("/_termdeck/api/v1/session", &laptop),
+            )
+            .await;
+            assert_eq!(laptop_session.status, StatusCode::OK);
 
-            let revoke_self = router
-                .clone()
-                .oneshot(unsafe_request(
-                    Method::POST,
+            let revoke_self = call(
+                &router,
+                unsafe_request(
+                    "POST",
                     format!("/_termdeck/api/v1/devices/{current_id}/revoke").as_str(),
-                    Body::empty(),
+                    Bytes::new(),
                     Some(&laptop),
                     true,
-                ))
-                .await
-                .unwrap_or_else(|error| match error {});
-            assert_eq!(revoke_self.status(), StatusCode::OK);
-            assert_eq!(
-                revoke_self
-                    .headers()
-                    .get_all(header::SET_COOKIE)
-                    .iter()
-                    .count(),
-                2
-            );
-            let laptop_revoked = router
-                .oneshot(authenticated_get("/_termdeck/api/v1/session", &laptop))
-                .await
-                .unwrap_or_else(|error| match error {});
-            assert_eq!(laptop_revoked.status(), StatusCode::UNAUTHORIZED);
+                ),
+            )
+            .await;
+            assert_eq!(revoke_self.status, StatusCode::OK);
+            assert_eq!(revoke_self.set_cookies.len(), 2);
+            let laptop_revoked = call(
+                &router,
+                authenticated_get("/_termdeck/api/v1/session", &laptop),
+            )
+            .await;
+            assert_eq!(laptop_revoked.status, StatusCode::UNAUTHORIZED);
         });
     }
 
@@ -7590,10 +8115,8 @@ mod auth_integration_tests {
             home.clone(),
         );
         assert!(matches!(set_password, Ok(ConfigAction::SetPassword(_))));
-        let set_password_no_dir = ServerConfig::parse_with_home(
-            [OsString::from("--set-password-stdin")],
-            home.clone(),
-        );
+        let set_password_no_dir =
+            ServerConfig::parse_with_home([OsString::from("--set-password-stdin")], home.clone());
         assert!(matches!(
             set_password_no_dir,
             Err(ServerError::AuthDirectoryRequired)
@@ -7676,10 +8199,12 @@ Max locked memory         unlimited            unlimited            bytes
 ";
         assert!(super::parse_memlock_allows_future(unlimited));
 
-        let exact_4g = "Max locked memory         4294967296           4294967296           bytes\n";
+        let exact_4g =
+            "Max locked memory         4294967296           4294967296           bytes\n";
         assert!(super::parse_memlock_allows_future(exact_4g));
 
-        let below_4g = "Max locked memory         4294967295           4294967295           bytes\n";
+        let below_4g =
+            "Max locked memory         4294967295           4294967295           bytes\n";
         assert!(!super::parse_memlock_allows_future(below_4g));
 
         assert!(!super::parse_memlock_allows_future(""));
@@ -7690,8 +8215,8 @@ Max locked memory         unlimited            unlimited            bytes
     fn set_owner_password_from_reader_rotates_and_preserves_sessions() {
         let dir = TestDirectory::new("set-password-stdin");
         let auth_dir = dir.path().join("auth");
-        let host = HostId::new("host-rotate")
-            .unwrap_or_else(|error| panic!("invalid host id: {error}"));
+        let host =
+            HostId::new("host-rotate").unwrap_or_else(|error| panic!("invalid host id: {error}"));
         let owner = OwnerId::new("owner-rotate")
             .unwrap_or_else(|error| panic!("invalid owner id: {error}"));
         let config = super::SetPasswordConfig {

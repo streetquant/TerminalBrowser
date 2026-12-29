@@ -277,6 +277,7 @@ window.T1000TerminalCopy = {
     const MODIFIER_KEYS = new Set(["Shift", "Control", "Alt", "Meta", "CapsLock", "NumLock", "ScrollLock"]);
     let press = null;
     let pinnedSel = null;
+    let pinnedWriteFrame = 0;
     let edgeTimer = 0;
     let replaying = false;
     const subscriptions = [];
@@ -298,7 +299,16 @@ window.T1000TerminalCopy = {
         edgeTimer = 0;
       }
     };
-    const clearPinned = () => { pinnedSel = null; };
+    const cancelPinnedWriteFrame = () => {
+      if (pinnedWriteFrame) {
+        window.cancelAnimationFrame?.(pinnedWriteFrame);
+        pinnedWriteFrame = 0;
+      }
+    };
+    const clearPinned = () => {
+      cancelPinnedWriteFrame();
+      pinnedSel = null;
+    };
     const screenRect = () => {
       const screen = terminalApi.terminal?.element?.querySelector?.(".xterm-screen");
       const rect = screen?.getBoundingClientRect?.();
@@ -710,7 +720,7 @@ window.T1000TerminalCopy = {
       if (typeof event.buttons === "number" && (event.buttons & 1)) return;
       restorePinnedHighlight();
     };
-    const onWriteParsed = () => {
+    const runWriteParsed = () => {
       if (disposed || !mouseReporting()) return;
       const active = press && press.dragging ? press : pinnedSel;
       if (!active || !active.vdoc) return;
@@ -735,6 +745,23 @@ window.T1000TerminalCopy = {
       active.vdoc.prevScreen = nextScreen;
       if (active === press) renderPressHighlight();
       else restorePinnedHighlight();
+    };
+    const onWriteParsed = () => {
+      if (disposed || !mouseReporting()) return;
+      if (press && press.dragging) {
+        runWriteParsed();
+        return;
+      }
+      if (!pinnedSel || !pinnedSel.vdoc) return;
+      if (typeof window.requestAnimationFrame !== "function") {
+        runWriteParsed();
+        return;
+      }
+      if (pinnedWriteFrame) return;
+      pinnedWriteFrame = window.requestAnimationFrame(() => {
+        pinnedWriteFrame = 0;
+        runWriteParsed();
+      });
     };
     const terminalRef = terminalApi.terminal;
     if (typeof terminalRef?.onWriteParsed === "function") {
