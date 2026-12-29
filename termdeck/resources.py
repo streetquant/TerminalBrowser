@@ -4,6 +4,7 @@ import json
 import os
 import re
 import shlex
+import sqlite3
 import stat
 import threading
 import time
@@ -65,6 +66,54 @@ _CODEX_RESTART_FLAGS = frozenset(
     }
 )
 _OPEN_CODE_MODEL_RE = re.compile(r"^(?:opencode|opencode-go)/[A-Za-z0-9._:+-]+$")
+_OPENCODE2_SESSION_RE = re.compile(r"^ses_[A-Za-z0-9]{8,64}$")
+_AGY_SLOT_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
+_AGY_MODEL_RE = re.compile(r"^[A-Za-z0-9 .()_:/-]{1,80}$")
+_CODEX_LOCAL_ROOT = "/warp/projects/softwares/codex-local"
+_LOCAL_BIN_DIR = Path("/home/arch/.local/bin")
+_OPENCODE2_BIN = _LOCAL_BIN_DIR / "opencode2"
+_CODEX_LOCAL_BIN = _LOCAL_BIN_DIR / "codex-local"
+_CODEX_LOCAL_NO_SKILL_BIN = Path(_CODEX_LOCAL_ROOT) / "bin" / "codex-local-no-skill"
+_OPENCODE2_NONINTERACTIVE = frozenset(
+    {
+        "acp", "api", "auth", "completion", "completions", "debug", "help",
+        "mcp", "mini", "models", "pair", "plugin", "reload", "run", "serve",
+        "service", "session", "stats", "uninstall", "update", "upgrade", "version",
+    }
+)
+_SAFE_INTERACTIVE_TUIS = frozenset(
+    {
+        "btop", "glances", "htop", "k9s", "lazygit", "lf", "mc",
+        "ncdu", "nvitop", "nvtop", "ranger", "tig", "yazi",
+    }
+)
+_LAUNCHER_WRAPPER_NAMES = frozenset(
+    {
+        "agy-tab", "br-workspace-exec", "caam", "codex-contained-user.sh",
+        "codex-local", "codex-local-no-skill", "codex-runtime-scope-prepare.py",
+        "opencode-workspace-launch.py",
+    }
+)
+_CODEX_LOCAL_CONFIG_KEYS = frozenset(
+    {
+        "agents.default_subagent_model",
+        "agents.default_subagent_reasoning_effort",
+        "model",
+        "model_auto_compact_token_limit",
+        "model_catalog_json",
+        "model_context_window",
+        "model_providers.local_router.base_url",
+        "model_reasoning_effort",
+    }
+)
+_COMPUTE_FABRIC_SHELL_ENV_KEYS = frozenset(
+    {
+        "shell_environment_policy.set.BASH_ENV",
+        "shell_environment_policy.set.COMPUTE_FABRIC_NATIVE_WRAPPED",
+        "shell_environment_policy.set.COMPUTE_FABRIC_PRIOR_BASH_ENV",
+        "shell_environment_policy.set.LD_PRELOAD",
+    }
+)
 _OPEN_CODE_CONFIG_KEYS = frozenset(
     {
         "model_provider",
@@ -245,11 +294,62 @@ def _canonical_opencode_observation(
     return ("codex-opencode", "-m", model, *launch_args)
 
 
+def _is_codex_local_process(
+    argv: Sequence[str],
+    environment: dict[str, str] | None,
+) -> tuple[bool, bool]:
+    is_local = False
+    if environment and environment.get("CODEX_LOCAL_ROOT"):
+        if os.path.normpath(environment["CODEX_LOCAL_ROOT"]) == _CODEX_LOCAL_ROOT:
+            is_local = True
+    if not is_local and argv:
+        if os.path.normpath(str(argv[0])) == f"{_CODEX_LOCAL_ROOT}/native/bin/codex":
+            is_local = True
+    is_no_skill = bool(is_local and environment and environment.get("CODEX_LOCAL_NO_SKILL") == "1")
+    return is_local, is_no_skill
+
+
+def _is_safe_codex_wrapper_config(
+    raw: str,
+    environment: dict[str, str],
+    *,
+    is_codex_local: bool,
+    is_no_skill: bool,
+) -> bool:
+    if "=" not in raw:
+        return False
+    raw_key, raw_value = raw.split("=", 1)
+    key = raw_key.strip().strip("\"'")
+    value = _unquote_config_value(raw_value.strip())
+    if key == "sqlite_home":
+        codex_home = environment.get("CODEX_HOME", "")
+        return bool(
+            codex_home
+            and Path(codex_home).is_absolute()
+            and os.path.normpath(value) == os.path.normpath(codex_home)
+        )
+    if key == "history.persistence":
+        return value == "save-all"
+    if key.startswith("mcp_servers.compute_fabric."):
+        return True
+    if key in _COMPUTE_FABRIC_SHELL_ENV_KEYS:
+        return True
+    if is_codex_local:
+        if key in _CODEX_LOCAL_CONFIG_KEYS:
+            return True
+        if is_no_skill and (
+            key in {"skills.include_instructions", "skills.bundled.enabled"}
+            or key.startswith("skills.")
+        ):
+            return True
+    return False
+
+
 def _managed_codex_observation_argv(
     pid: int,
     argv: tuple[str, ...],
 ) -> tuple[str, ...]:
-    """Remove only verified TermDeck or codex-opencode launch decoration."""
+    """Remove only verified TermDeck, Compute Fabric, or codex-local decoration."""
 
     environment = _process_environment(pid)
     if environment is None:
@@ -257,24 +357,101 @@ def _managed_codex_observation_argv(
     opencode = _canonical_opencode_observation(argv, environment)
     if opencode is not None:
         return opencode
+    if not argv or Path(argv[0]).name.casefold() != "codex":
+        return argv
 
-    if len(argv) < 3 or argv[1] not in {"-c", "--config"}:
-        return argv
-    codex_home = environment.get("CODEX_HOME", "")
-    if not codex_home or not Path(codex_home).is_absolute():
-        return argv
-    raw_value = argv[2]
-    if not raw_value.startswith("sqlite_home="):
-        return argv
-    configured = _unquote_config_value(raw_value.split("=", 1)[1])
-    if os.path.normpath(configured) != os.path.normpath(codex_home):
-        return argv
-    cleaned = [argv[0], *argv[3:]]
-    try:
-        cleaned.remove("--dangerously-bypass-hook-trust")
-    except ValueError:
-        pass
+    is_codex_local, is_no_skill = _is_codex_local_process(argv, environment)
+    proc_cwd = _process_cwd(pid)
+    cleaned: list[str] = [argv[0]]
+    index = 1
+    while index < len(argv):
+        token = str(argv[index])
+        if token in {"--no-daemon", "--dangerously-bypass-hook-trust"}:
+            index += 1
+            continue
+        if token in {"-C", "--cd"} and index + 1 < len(argv):
+            if proc_cwd and os.path.normpath(str(argv[index + 1])) == os.path.normpath(proc_cwd):
+                index += 2
+                continue
+            return argv
+        if token.startswith("--cd="):
+            if proc_cwd and os.path.normpath(token.partition("=")[2]) == os.path.normpath(proc_cwd):
+                index += 1
+                continue
+            return argv
+        if token in {"-c", "--config"}:
+            if index + 1 >= len(argv):
+                return argv
+            if _is_safe_codex_wrapper_config(
+                str(argv[index + 1]),
+                environment,
+                is_codex_local=is_codex_local,
+                is_no_skill=is_no_skill,
+            ):
+                index += 2
+                continue
+            return argv
+        if token.startswith("--config="):
+            if _is_safe_codex_wrapper_config(
+                token.partition("=")[2],
+                environment,
+                is_codex_local=is_codex_local,
+                is_no_skill=is_no_skill,
+            ):
+                index += 1
+                continue
+            return argv
+        if is_no_skill and token == "--disable" and index + 1 < len(argv):
+            if str(argv[index + 1]) in {"skill_search", "skill_mcp_dependency_install", "plugins"}:
+                index += 2
+                continue
+        if is_no_skill and token == "--sandbox" and index + 1 < len(argv):
+            if str(argv[index + 1]) == "danger-full-access":
+                index += 2
+                continue
+        cleaned.append(token)
+        index += 1
     return tuple(cleaned)
+
+
+def _process_exe(pid: int) -> str | None:
+    """Resolve one physical, non-deleted, owner-safe executable from /proc."""
+
+    try:
+        raw = os.readlink(f"{_PROC}/{pid}/exe")
+    except (FileNotFoundError, ProcessLookupError, PermissionError, OSError):
+        return None
+    if not raw or "\x00" in raw or raw.endswith(" (deleted)"):
+        return None
+    path = Path(raw)
+    if not path.is_absolute():
+        return None
+    try:
+        if path.resolve(strict=True) != path:
+            return None
+        info = path.lstat()
+    except OSError:
+        return None
+    if (
+        not stat.S_ISREG(info.st_mode)
+        or info.st_uid not in {0, os.geteuid()}
+        or info.st_mode & 0o022
+        or not os.access(path, os.X_OK)
+    ):
+        return None
+    return str(path)
+
+
+def _is_foreground_tty(stat_info: dict[str, int | str] | None) -> bool:
+    if not stat_info:
+        return False
+    try:
+        return (
+            int(stat_info.get("tty_nr", 0)) != 0
+            and int(stat_info.get("pgrp", -1)) == int(stat_info.get("tpgid", -2))
+        )
+    except (TypeError, ValueError):
+        return False
 
 
 def _process_cwd(pid: int) -> str | None:
@@ -422,18 +599,51 @@ def _cached_codex_rollout_metadata(
     return rows
 
 
+def _codex_thread_persisted(codex_home: Path, session_id: str) -> bool:
+    """Return whether a Codex thread UUID already exists on disk for resume."""
+
+    state_db = codex_home / "state_5.sqlite"
+    if state_db.is_file() and not state_db.is_symlink():
+        try:
+            conn = sqlite3.connect(f"file:{state_db}?mode=ro", uri=True, timeout=0.5)
+            try:
+                conn.execute("PRAGMA query_only=ON")
+                row = conn.execute(
+                    "SELECT 1 FROM threads WHERE id = ? LIMIT 1", (session_id,)
+                ).fetchone()
+                return row is not None
+            finally:
+                conn.close()
+        except sqlite3.Error:
+            return False
+    sessions_dir = codex_home / "sessions"
+    if sessions_dir.is_dir():
+        try:
+            for candidate in sessions_dir.rglob(f"*{session_id}.jsonl"):
+                if candidate.is_file():
+                    return True
+        except OSError:
+            return False
+    return False
+
+
 def _primary_codex_session_id(pid: int) -> str | None:
     """Find one process-bound primary Codex TUI session UUID.
 
-    Open rollout descriptors are authoritative. Some Codex builds close that
-    descriptor after startup, so a bounded fallback uses a directory metadata
-    index shared by every pane poll and requires a unique CLI rollout with the
-    same cwd and a creation timestamp within five minutes of the kernel process
-    start.  Final results are cached only by PID *and* kernel start identity.
+    Open rollout descriptors are authoritative. Open persisted thread writer
+    locks (``<CODEX_HOME>/thread-writer-locks/<uuid>.lock``) are checked next,
+    requiring proof that the thread row/rollout is persisted on disk so a fresh
+    0-turn session is never turned into an unresumable UUID. Some Codex builds
+    close descriptors after startup, so a bounded fallback uses a directory
+    metadata index shared by every pane poll and requires a unique CLI rollout
+    with the same cwd and a creation timestamp within five minutes of the kernel
+    process start. Final results are cached only by PID *and* kernel start
+    identity.
     """
 
     proc_cwd = _process_cwd(pid)
     candidates: list[tuple[int, int, str]] = []
+    writer_lock_candidates: list[tuple[Path, str]] = []
     try:
         fd_names = os.listdir(f"{_PROC}/{pid}/fd")
     except (FileNotFoundError, ProcessLookupError, PermissionError, OSError):
@@ -443,6 +653,11 @@ def _primary_codex_session_id(pid: int) -> str | None:
         try:
             target = Path(os.readlink(f"{_PROC}/{pid}/fd/{fd_name}"))
         except (FileNotFoundError, ProcessLookupError, PermissionError, OSError):
+            continue
+        if target.parent.name == "thread-writer-locks" and target.suffix == ".lock":
+            lock_id = _canonical_codex_session_id(target.stem)
+            if lock_id is not None and target.stem == lock_id:
+                writer_lock_candidates.append((target.parent.parent, lock_id))
             continue
         if "/sessions/" not in str(target) or target.suffix != ".jsonl":
             continue
@@ -460,6 +675,19 @@ def _primary_codex_session_id(pid: int) -> str | None:
     if candidates:
         candidates.sort()
         return candidates[0][2]
+
+    if writer_lock_candidates:
+        persisted = {
+            lock_id
+            for home_dir, lock_id in writer_lock_candidates
+            if _codex_thread_persisted(home_dir, lock_id)
+        }
+        if len(persisted) == 1:
+            return next(iter(persisted))
+        # A live thread-writer-lock proves this process already has an assigned
+        # thread; if it is not yet persisted on disk (0-turn fresh session), do
+        # not fall back to guessing an unrelated recent rollout in the same cwd.
+        return None
 
     stat = _parse_stat(pid)
     try:
@@ -532,17 +760,23 @@ def safe_codex_recovery_command(
     argv: Sequence[str],
     *,
     session_id: str | None = None,
+    codex_local_launcher: str | None = None,
 ) -> str | None:
-    """Return one canonical restart-safe Codex/codex-opencode command."""
+    """Return one canonical restart-safe Codex/codex-opencode/codex-local command."""
 
     if not argv:
         return None
     executable = Path(str(argv[0])).name.casefold()
-    if executable not in {"codex", "codex-opencode"}:
-        return None
+    if codex_local_launcher is not None:
+        if executable not in {"codex", "codex-local", "codex-local-no-skill"}:
+            return None
+        command: list[str] = [codex_local_launcher]
+    else:
+        if executable not in {"codex", "codex-opencode"}:
+            return None
+        command = [executable]
     args = [str(part) for part in argv[1:]]
-    command: list[str] = [executable]
-    if executable == "codex-opencode":
+    if codex_local_launcher is None and executable == "codex-opencode":
         if len(args) < 2 or args[0] not in {"-m", "--model"}:
             return None
         model = args[1]
@@ -554,29 +788,52 @@ def safe_codex_recovery_command(
     resume_id: str | None = None
     if "resume" in args:
         resume_index = args.index("resume")
-        launch_flags = args[:resume_index]
-        resume_args = args[resume_index + 1 :]
-        if len(resume_args) != 1:
+        launch_flags = list(args[:resume_index])
+        resume_tail = args[resume_index + 1 :]
+        positional: list[str] = []
+        tail_index = 0
+        while tail_index < len(resume_tail):
+            tok = resume_tail[tail_index]
+            if tok == "--sandbox":
+                if tail_index + 1 >= len(resume_tail) or resume_tail[tail_index + 1] != "workspace-write":
+                    return None
+                launch_flags.extend((tok, "workspace-write"))
+                tail_index += 2
+                continue
+            if tok in _CODEX_RESTART_FLAGS:
+                launch_flags.append(tok)
+                tail_index += 1
+                continue
+            if tok.startswith("-"):
+                return None
+            positional.append(tok)
+            tail_index += 1
+        if len(positional) != 1:
             return None
-        resume_id = _canonical_codex_session_id(resume_args[0])
+        resume_id = _canonical_codex_session_id(positional[0])
         if resume_id is None:
             return None
     else:
         launch_flags = args
 
     normalized_flags: list[str] = []
+    seen_flags: set[str] = set()
     index = 0
     while index < len(launch_flags):
         flag = launch_flags[index]
         if flag == "--sandbox":
             if index + 1 >= len(launch_flags) or launch_flags[index + 1] != "workspace-write":
                 return None
-            normalized_flags.extend((flag, "workspace-write"))
+            if "--sandbox" not in seen_flags:
+                normalized_flags.extend((flag, "workspace-write"))
+                seen_flags.add("--sandbox")
             index += 2
             continue
         if flag not in _CODEX_RESTART_FLAGS:
             return None
-        normalized_flags.append(flag)
+        if flag not in seen_flags:
+            normalized_flags.append(flag)
+            seen_flags.add(flag)
         index += 1
 
     observed_id = _canonical_codex_session_id(session_id) if session_id else None
@@ -709,9 +966,15 @@ def _omp_recovery_metadata(pid: int, argv: Sequence[str]) -> tuple[str, str] | N
     if not argv or not (Path(argv[0]).name == "omp" or any(
             value.endswith("/@oh-my-pi/pi-coding-agent/dist/cli.js") for value in argv[:3])):
         return None
-    if not Path(argv[0]).is_absolute():
-        return None  # A future PATH lookup could select a different program.
-    launch = [argv[0]]
+    if Path(argv[0]).is_absolute():
+        launch = [argv[0]]
+    elif Path(argv[0]).name == "omp":
+        exe = _process_exe(pid)
+        if exe is None or Path(exe).name != "omp":
+            return None  # A future PATH lookup could select a different program.
+        launch = [exe]
+    else:
+        return None
     if Path(argv[0]).name != "omp":
         index = next(i for i, value in enumerate(argv[:3])
                      if value.endswith("/@oh-my-pi/pi-coding-agent/dist/cli.js"))
@@ -781,6 +1044,282 @@ def _omp_recovery_metadata(pid: int, argv: Sequence[str]) -> tuple[str, str] | N
         return None
 
 
+def _extract_opencode2_session_arg(args: Sequence[str]) -> str | None:
+    index = 0
+    while index < len(args):
+        tok = str(args[index])
+        if tok == "--":
+            break
+        if tok in {"-s", "--session"} and index + 1 < len(args):
+            cand = str(args[index + 1]).strip()
+            return cand if _OPENCODE2_SESSION_RE.fullmatch(cand) else None
+        if tok.startswith("--session="):
+            cand = tok.partition("=")[2].strip()
+            return cand if _OPENCODE2_SESSION_RE.fullmatch(cand) else None
+        index += 1
+    return None
+
+
+def _opencode2_has_noninteractive_subcommand(args: Sequence[str]) -> bool:
+    value_opts = {
+        "--server", "--session", "-s", "--prompt", "-p", "--log-level",
+        "--completions", "--model", "-m", "--agent", "--file", "-f",
+        "--title", "--format", "--hostname", "--port", "--cors",
+        "--data", "-d", "--header", "-H", "--param", "--replay-limit", "--variant",
+    }
+    index = 0
+    while index < len(args):
+        tok = str(args[index])
+        if tok == "--":
+            break
+        if tok in value_opts:
+            index += 2
+            continue
+        if tok.startswith("-"):
+            index += 1
+            continue
+        if tok in _OPENCODE2_NONINTERACTIVE:
+            return True
+        index += 1
+    return False
+
+
+def _opencode2_unique_session_from_db(pid: int, cwd: str, environment: dict[str, str]) -> str | None:
+    db_raw = environment.get("OPENCODE_DB")
+    if not db_raw:
+        data_home = environment.get("XDG_DATA_HOME")
+        if data_home:
+            db_raw = str(Path(data_home) / "opencode" / "opencode2.db")
+    if not db_raw:
+        return None
+    db_path = Path(db_raw)
+    if not db_path.is_file() or db_path.is_symlink():
+        return None
+    started_at = _process_start_epoch(pid)
+    if started_at is None:
+        return None
+    min_ms = int((started_at - 5.0) * 1000)
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=0.5)
+        try:
+            conn.execute("PRAGMA query_only=ON")
+            rows = conn.execute(
+                "SELECT id FROM session_v2 "
+                "WHERE parent_id IS NULL AND time_updated >= ? AND time_created >= ? AND directory = ? "
+                "ORDER BY time_updated DESC LIMIT 2",
+                (min_ms, min_ms, cwd),
+            ).fetchall()
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return None
+    if len(rows) == 1 and isinstance(rows[0][0], str) and _OPENCODE2_SESSION_RE.fullmatch(rows[0][0]):
+        return rows[0][0]
+    return None
+
+
+def _opencode2_recovery_metadata(
+    pid: int,
+    argv: Sequence[str],
+    tree_pids: Sequence[int],
+) -> tuple[str, str] | None:
+    if not argv:
+        return None
+    first_name = Path(str(argv[0])).name
+    is_relay = first_name == "opencode-osc52-relay" or (
+        len(argv) >= 2 and Path(str(argv[1])).name == "opencode-osc52-relay"
+    )
+    is_exe = first_name == "opencode.exe"
+    if not is_relay and not is_exe:
+        return None
+    tail = argv[2:] if (is_relay and first_name != "opencode-osc52-relay") else argv[1:]
+    if _opencode2_has_noninteractive_subcommand(tail):
+        return None
+    if not (_OPENCODE2_BIN.is_file() and os.access(_OPENCODE2_BIN, os.X_OK)):
+        return None
+    stat_info = _parse_stat(pid)
+    if not _is_foreground_tty(stat_info):
+        if not is_exe or not stat_info:
+            return None
+        ppid = int(stat_info.get("ppid", -1))
+        if ppid not in tree_pids or not _is_foreground_tty(_parse_stat(ppid)):
+            return None
+    cwd = _process_cwd(pid)
+    if not cwd:
+        return None
+    session_id = _extract_opencode2_session_arg(tail)
+    if session_id is None:
+        env = _process_environment(pid) or {}
+        session_id = _opencode2_unique_session_from_db(pid, cwd, env)
+    if session_id is not None:
+        return shlex.join([str(_OPENCODE2_BIN), "-s", session_id]), cwd
+    return shlex.join([str(_OPENCODE2_BIN)]), cwd
+
+
+def _extract_agy_flags(args: Sequence[str]) -> tuple[str | None, str | None]:
+    conv_id: str | None = None
+    model: str | None = None
+    index = 0
+    while index < len(args):
+        tok = str(args[index])
+        if tok == "--":
+            break
+        for prefix in ("--conversation=", "--resume=", "-r="):
+            if tok.startswith(prefix):
+                cand = _canonical_codex_session_id(tok[len(prefix):].strip())
+                if cand is not None:
+                    conv_id = cand
+                break
+        else:
+            if tok in {"--conversation", "--resume", "-r"} and index + 1 < len(args):
+                cand = _canonical_codex_session_id(str(args[index + 1]).strip())
+                if cand is not None:
+                    conv_id = cand
+                index += 2
+                continue
+            if tok == "--model" and index + 1 < len(args):
+                cand_m = str(args[index + 1]).strip()
+                if _AGY_MODEL_RE.fullmatch(cand_m):
+                    model = cand_m
+                index += 2
+                continue
+            if tok.startswith("--model="):
+                cand_m = tok.partition("=")[2].strip()
+                if _AGY_MODEL_RE.fullmatch(cand_m):
+                    model = cand_m
+        index += 1
+    return conv_id, model
+
+
+def _agy_presence_conversation_id(pid: int, app_data_dir: str | None) -> str | None:
+    try:
+        fd_names = os.listdir(f"{_PROC}/{pid}/fd")
+    except (FileNotFoundError, ProcessLookupError, PermissionError, OSError):
+        return None
+    expected_dir = (
+        os.path.normpath(str(Path(app_data_dir) / "presence"))
+        if app_data_dir and Path(app_data_dir).is_absolute()
+        else None
+    )
+    found: set[str] = set()
+    for fd_name in fd_names:
+        try:
+            target = Path(os.readlink(f"{_PROC}/{pid}/fd/{fd_name}"))
+        except (FileNotFoundError, ProcessLookupError, PermissionError, OSError):
+            continue
+        if target.suffix != ".lock" or target.parent.name != "presence":
+            continue
+        if expected_dir is not None and os.path.normpath(str(target.parent)) != expected_dir:
+            continue
+        cid = _canonical_codex_session_id(target.stem)
+        if cid is not None and target.stem == cid:
+            found.add(cid)
+    return next(iter(found)) if len(found) == 1 else None
+
+
+def _agy_recovery_metadata(
+    pid: int,
+    argv: Sequence[str],
+    tree_pids: Sequence[int],
+) -> tuple[str, str] | None:
+    if not argv:
+        return None
+    name = Path(str(argv[0])).name
+    if name != "agy-native-original":
+        exe = _process_exe(pid)
+        if exe is None or Path(exe).name != "agy-native-original":
+            return None
+    stat_info = _parse_stat(pid)
+    if not _is_foreground_tty(stat_info):
+        return None
+    cwd = _process_cwd(pid)
+    if not cwd:
+        return None
+    env = _process_environment(pid) or {}
+    conv_id, model = _extract_agy_flags(argv[1:])
+    if conv_id is None:
+        conv_id = _agy_presence_conversation_id(pid, env.get("ANTIGRAVITY_APP_DATA_DIR"))
+    slot = (env.get("AGY_ACCOUNT_SLOT") or "").strip()
+    launcher: Path | None = None
+    if slot and _AGY_SLOT_RE.fullmatch(slot):
+        cand = _LOCAL_BIN_DIR / f"agy-{slot}"
+        if cand.exists() and os.access(cand, os.X_OK):
+            launcher = cand
+    if launcher is None:
+        cand = _LOCAL_BIN_DIR / "agy"
+        if cand.exists() and os.access(cand, os.X_OK):
+            launcher = cand
+    if launcher is None:
+        return None
+    # Check whether the parent caam launcher explicitly passed --model.
+    explicit_model: str | None = None
+    if model and model != "Orchestrator (Neon)":
+        explicit_model = model
+    elif model == "Orchestrator (Neon)" and stat_info:
+        ppid = int(stat_info.get("ppid", -1))
+        if ppid in tree_pids:
+            pargv = _process_argv(ppid) or ()
+            if "--" in pargv:
+                _, pmodel = _extract_agy_flags(pargv[pargv.index("--") + 1 :])
+                if pmodel:
+                    explicit_model = pmodel
+    parts = [str(launcher)]
+    if explicit_model:
+        parts.extend(["--model", explicit_model])
+    if conv_id:
+        parts.append(f"--conversation={conv_id}")
+    return shlex.join(parts), cwd
+
+
+def _safe_interactive_tui_recovery_metadata(
+    pid: int,
+    argv: Sequence[str],
+) -> tuple[str, str] | None:
+    if len(argv) != 1:
+        return None
+    name = Path(str(argv[0])).name
+    if name not in _SAFE_INTERACTIVE_TUIS:
+        return None
+    if not _is_foreground_tty(_parse_stat(pid)):
+        return None
+    exe = _process_exe(pid)
+    if exe is None or Path(exe).name not in _SAFE_INTERACTIVE_TUIS:
+        return None
+    cwd = _process_cwd(pid)
+    if not cwd:
+        return None
+    return shlex.join([exe]), cwd
+
+
+def _is_booting_launcher_wrapper(pid: int, argv: Sequence[str]) -> bool:
+    if not argv:
+        return False
+    first = Path(str(argv[0])).name
+    if first in _LAUNCHER_WRAPPER_NAMES:
+        return _is_foreground_tty(_parse_stat(pid))
+    if len(argv) >= 2 and Path(str(argv[1])).name in _LAUNCHER_WRAPPER_NAMES:
+        return _is_foreground_tty(_parse_stat(pid))
+    if len(argv) >= 3 and first in {"sh", "bash"} and argv[1] == "-c" and "__termdeck_status" in str(argv[2]):
+        return True
+    return False
+
+
+def _make_owner_revalidator(pid: int, identity: dict | None, argv: Sequence[str], recompute, expected):
+    arguments = tuple(argv)
+
+    def current() -> bool:
+        after = _parse_stat(pid)
+        return bool(
+            identity
+            and after
+            and all(after.get(key) == identity.get(key) for key in ("starttime", "tty_nr", "pgrp", "tpgid"))
+            and tuple(_process_argv(pid) or ()) == arguments
+            and recompute() == expected
+        )
+
+    return current
+
+
 def observe_recovery_metadata(
     root_pid: int,
     *,
@@ -789,38 +1328,52 @@ def observe_recovery_metadata(
 ) -> tuple[bool, str | None, str | None]:
     """Observe a safe resumable command and its cwd below a managed pane.
 
-    The boolean distinguishes an idle, readable process tree from a vanished
-    or unreadable one. Callers may clear a stale snapshot only for the former.
-    Walking descendants handles terminal wrappers whose tmux pane process is
-    not the shell or foreground TUI itself.
+    The boolean distinguishes an idle, readable process tree from a vanished,
+    unreadable, or in-flight launcher one. Callers may clear a stale snapshot
+    only for the former. Walking descendants handles terminal wrappers whose
+    tmux pane process is not the shell or foreground TUI itself.
     """
 
     pids = process_tree(root_pid)
     if not pids:
         return False, None, None
     observed = False
-    weaker_codex: tuple[str, str | None] | None = None
+    booting_launcher = False
+    weaker_codex: tuple[str, str | None, object] | None = None
+    fallback_tui: tuple[str, str, object] | None = None
     for pid in pids:
         argv = _process_argv(pid)
         if argv is None:
             continue
         observed = True
-        omp_identity = _parse_stat(pid)
+        if _is_booting_launcher_wrapper(pid, argv):
+            booting_launcher = True
+        proc_identity = _parse_stat(pid)
         omp = _omp_recovery_metadata(pid, argv)
         if omp is not None:
             if owner_callback is not None:
                 # Carry the observed generation to the SQLite write boundary;
                 # a row CAS alone cannot detect an application exit/exec race.
-                def current(proc_pid=pid, identity=omp_identity, arguments=tuple(argv), metadata=omp):
-                    after = _parse_stat(proc_pid)
-                    return bool(identity and after and all(after.get(key) == identity.get(key)
-                        for key in ("starttime", "tty_nr", "pgrp", "tpgid"))
-                        and tuple(_process_argv(proc_pid) or ()) == arguments
-                        and _omp_recovery_metadata(proc_pid, arguments) == metadata)
-                owner_callback(current)
+                owner_callback(
+                    _make_owner_revalidator(
+                        pid,
+                        proc_identity,
+                        argv,
+                        lambda p=pid, a=tuple(argv): _omp_recovery_metadata(p, a),
+                        omp,
+                    )
+                )
             return True, *omp
+
+        env = _process_environment(pid)
+        is_codex_local, is_no_skill = _is_codex_local_process(argv, env)
         managed_argv = _managed_codex_observation_argv(pid, argv)
         managed_name = Path(managed_argv[0]).name.casefold() if managed_argv else ""
+        codex_local_launcher: str | None = None
+        if is_codex_local:
+            cand_bin = _CODEX_LOCAL_NO_SKILL_BIN if is_no_skill else _CODEX_LOCAL_BIN
+            if cand_bin.exists() and os.access(cand_bin, os.X_OK):
+                codex_local_launcher = str(cand_bin)
         session_id = (
             _primary_codex_session_id(pid)
             if managed_name in {"codex", "codex-opencode"}
@@ -829,9 +1382,28 @@ def observe_recovery_metadata(
         command = safe_codex_recovery_command(
             managed_argv,
             session_id=session_id,
+            codex_local_launcher=codex_local_launcher,
         )
         if command is not None:
             cwd = _process_cwd(pid)
+            if is_codex_local and codex_local_launcher is not None:
+                if session_id is not None or _is_foreground_tty(proc_identity):
+                    if owner_callback is not None and cwd is not None:
+                        expected = (command, cwd)
+
+                        def recompute_local(p=pid, a=tuple(argv), lch=codex_local_launcher):
+                            m_argv = _managed_codex_observation_argv(p, a)
+                            sid = _primary_codex_session_id(p)
+                            cmd = safe_codex_recovery_command(
+                                m_argv, session_id=sid, codex_local_launcher=lch
+                            )
+                            return (cmd, _process_cwd(p)) if cmd is not None else None
+
+                        owner_callback(
+                            _make_owner_revalidator(pid, proc_identity, argv, recompute_local, expected)
+                        )
+                    return True, command, cwd
+                continue
             if session_id is not None:
                 # Contained Codex deliberately enters a fresh session with
                 # bubblewrap, so the native process has no host-side controlling
@@ -841,19 +1413,39 @@ def observe_recovery_metadata(
                 if authority_callback is not None and cwd is not None:
                     authority_callback(pid, command, cwd)
                 return True, command, cwd
-            stat = _parse_stat(pid)
-            if not stat:
-                continue
-            # Weaker Node/containment launchers do not own the primary rollout.
-            # Require host foreground-TTY ownership before retaining one as a
-            # fallback so background launchers are never replayed automatically.
-            if int(stat.get("tty_nr", 0)) == 0 or int(
-                stat.get("pgrp", -1)
-            ) != int(stat.get("tpgid", -2)):
+            if not _is_foreground_tty(proc_identity):
                 continue
             if weaker_codex is None:
-                weaker_codex = (command, cwd)
+                weaker_codex = (command, cwd, None)
             continue
+
+        agy = _agy_recovery_metadata(pid, argv, pids)
+        if agy is not None:
+            if owner_callback is not None:
+                owner_callback(
+                    _make_owner_revalidator(
+                        pid,
+                        proc_identity,
+                        argv,
+                        lambda p=pid, a=tuple(argv), tp=tuple(pids): _agy_recovery_metadata(p, a, tp),
+                        agy,
+                    )
+                )
+            return True, *agy
+
+        oc2 = _opencode2_recovery_metadata(pid, argv, pids)
+        if oc2 is not None:
+            if owner_callback is not None:
+                owner_callback(
+                    _make_owner_revalidator(
+                        pid,
+                        proc_identity,
+                        argv,
+                        lambda p=pid, a=tuple(argv), tp=tuple(pids): _opencode2_recovery_metadata(p, a, tp),
+                        oc2,
+                    )
+                )
+            return True, *oc2
 
         claude_session_id = _primary_claude_session_id(pid) if _claude_process(argv) else None
         if claude_session_id is not None:
@@ -862,21 +1454,30 @@ def observe_recovery_metadata(
             )
         else:
             command = safe_claude_recovery_command(argv)
-        if command is None:
-            continue
-        stat = _parse_stat(pid)
-        if not stat:
-            continue
-        # cc-go-ulw is a direct terminal launcher, so exact Claude recovery is
-        # retained only for the foreground TTY process.  This excludes detached
-        # helpers which may briefly share the primary transcript descriptor.
-        if int(stat.get("tty_nr", 0)) == 0 or int(stat.get("pgrp", -1)) != int(
-            stat.get("tpgid", -2)
-        ):
-            continue
-        return True, command, _process_cwd(pid)
+        if command is not None:
+            if not _is_foreground_tty(proc_identity):
+                continue
+            return True, command, _process_cwd(pid)
+
+        if fallback_tui is None:
+            tui = _safe_interactive_tui_recovery_metadata(pid, argv)
+            if tui is not None:
+                check = _make_owner_revalidator(
+                    pid,
+                    proc_identity,
+                    argv,
+                    lambda p=pid, a=tuple(argv): _safe_interactive_tui_recovery_metadata(p, a),
+                    tui,
+                )
+                fallback_tui = (tui[0], tui[1], check)
     if weaker_codex is not None:
         return True, weaker_codex[0], weaker_codex[1]
+    if fallback_tui is not None:
+        if owner_callback is not None:
+            owner_callback(fallback_tui[2])
+        return True, fallback_tui[0], fallback_tui[1]
+    if booting_launcher:
+        return False, None, None
     return observed, None, None
 
 

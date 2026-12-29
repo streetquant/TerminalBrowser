@@ -280,11 +280,16 @@ def recovery_command_specificity(command: str | None) -> int:
     except ValueError:
         return 1
     for index, token in enumerate(parts):
-        if token == "resume" and index + 1 < len(parts) and parts[index + 1].strip():
+        if token == "resume":
+            for next_tok in parts[index + 1 :]:
+                if not next_tok.startswith("-") and next_tok.strip():
+                    return 3
+        if token in {"--resume", "-s", "--session", "--conversation"} and index + 1 < len(parts) and parts[index + 1].strip():
             return 3
-        if token == "--resume" and index + 1 < len(parts) and parts[index + 1].strip():
-            return 3
-        if token.startswith("--resume=") and token.partition("=")[2].strip():
+        if (
+            token.startswith(("--resume=", "--session=", "--conversation="))
+            and token.partition("=")[2].strip()
+        ):
             return 3
     return 1
 

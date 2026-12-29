@@ -450,3 +450,81 @@ def test_pipe_restart_preserves_user_pipe_and_live_writer_lease(tmp_path, monkey
             os.kill(stopped_sink, signal.SIGCONT)
         subprocess.run(('/usr/bin/tmux', 'kill-server'), capture_output=True, timeout=5)
         store.close()
+
+
+def test_real_tmux_saved_app_survives_server_loss_and_returns_to_shell(tmp_path, monkeypatch):
+    import shlex
+    import time
+    from termdeck.directory_tracking import save_recovery_metadata
+    from termdeck.recovery_authority_context import RecoveryObservationBatch
+    from termdeck.startup_recovery import recover_saved_terminals
+
+    runtime = tmp_path / "tmux"
+    runtime.mkdir(mode=0o700)
+    work = tmp_path / "workspace"
+    work.mkdir(mode=0o700)
+    marker = tmp_path / "app-relaunched.txt"
+    app = tmp_path / "mock-cli-app"
+    app.write_text(
+        f"#!/bin/sh\nprintf '%s\\n' \"$PWD\" > {shlex.quote(str(marker))}\nread -r _quit\nexit 0\n",
+        encoding="utf-8",
+    )
+    app.chmod(0o700)
+
+    for key in ("TERMDECK_STATE_ROOT", "TERMDECK_TMUX_RUNTIME", "TERMDECK_TMUX_IDENTITY", "TMUX", "TMUX_PANE"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("TMUX_TMPDIR", str(runtime))
+
+    store = SessionStore(tmp_path / "sessions.sqlite3", provision_auth_scopes=False)
+    record = store.create(name="app-tab", tag="test", cwd=str(work), command="/bin/bash")
+    record = store.update(record.id, status="running")
+
+    def tmux(*args):
+        return subprocess.check_output(("/usr/bin/tmux", *args), text=True, timeout=5).strip()
+
+    try:
+        tmux("new-session", "-d", "-s", record.tmux_name, "-c", str(work), "/bin/bash")
+        fake_backend = SimpleNamespace(
+            recovery_observations=lambda _recs, **_kw: RecoveryObservationBatch(
+                {record.id: (str(app), str(work))}, {}
+            )
+        )
+        assert save_recovery_metadata(store, fake_backend, tmp_path / "durability") == 1
+        saved = store.get(record.id)
+        assert saved.recovery_command == str(app)
+        assert recipe_from_record(saved).command == str(app)
+
+        # Simulate total host/tmux crash and wait for server shutdown.
+        tmux("kill-server")
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            probe = subprocess.run(("/usr/bin/tmux", "list-sessions"), capture_output=True, text=True, timeout=5)
+            if probe.returncode != 0 and ("no server running" in probe.stderr.lower() or "no such file" in probe.stderr.lower()):
+                break
+            time.sleep(0.05)
+
+        result = recover_saved_terminals(
+            store,
+            TmuxBackend(executable="/usr/bin/tmux"),
+            runtime_root=tmp_path / "runtime",
+            boot_id="boot-crash-recovery-test",
+            readiness_timeout=15.0,
+        )
+        assert result["all_eligible_ready"] is True
+
+        deadline = time.monotonic() + 8.0
+        while not marker.exists() or marker.read_text(encoding="utf-8").strip() != str(work):
+            assert time.monotonic() < deadline
+            time.sleep(0.05)
+
+        # Exiting the recovered app cleanly (exit 0) must return to interactive bash.
+        tmux("send-keys", "-t", record.tmux_name, "Enter")
+        deadline = time.monotonic() + 5.0
+        while "[T1000 application exited; interactive shell ready]" not in tmux(
+            "capture-pane", "-p", "-t", record.tmux_name
+        ):
+            assert time.monotonic() < deadline
+            time.sleep(0.05)
+    finally:
+        subprocess.run(("/usr/bin/tmux", "kill-server"), capture_output=True, timeout=5)
+        store.close()

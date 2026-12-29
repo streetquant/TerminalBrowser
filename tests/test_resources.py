@@ -728,3 +728,246 @@ def test_omp_owner_revalidator_rejects_process_generation_change(monkeypatch):
     assert len(checks) == 1 and checks[0]()
     identity["starttime"] += 1
     assert not checks[0]()
+
+
+def test_omp_bare_argv_resolves_physical_proc_exe(tmp_path, monkeypatch):
+    import shlex
+    exe_path = tmp_path / "omp"
+    exe_path.write_text("#!/bin/sh\n")
+    exe_path.chmod(0o700)
+    agent = tmp_path / ".omp" / "agent"
+    breadcrumbs = agent / "terminal-sessions"
+    breadcrumbs.mkdir(parents=True)
+    cwd = tmp_path / "proj"
+    cwd.mkdir()
+    native = agent / "session.jsonl"
+    native.write_text(
+        json.dumps({"type": "session", "id": "d2a7ed1b-d6fd-45de-8342-5f10cfed3c07", "cwd": str(cwd)}) + "\n"
+    )
+    native.chmod(0o600)
+    cwdstat = cwd.stat()
+    breadcrumb = breadcrumbs / "pts-42"
+    breadcrumb.write_text(f"{cwd}\n{native}\ncwdstat {cwdstat.st_dev} {cwdstat.st_ino}\n")
+    breadcrumb.chmod(0o600)
+    identity = {"tty_nr": 42, "pgrp": 123, "tpgid": 123, "starttime": 100}
+    monkeypatch.setattr(resources_module, "_parse_stat", lambda _: dict(identity))
+    monkeypatch.setattr(resources_module, "_process_cwd", lambda _: str(cwd))
+    monkeypatch.setattr(resources_module, "_process_environment", lambda _: {"HOME": str(tmp_path)})
+    monkeypatch.setattr(resources_module, "_boot_time", lambda: int(time.time()) - 30)
+    monkeypatch.setattr(resources_module.os, "readlink", lambda p: str(exe_path) if p.endswith("/exe") else "/dev/pts/42")
+
+    result = resources_module._omp_recovery_metadata(123, ["omp", "--resume", "d2a7ed1b-d6fd-45de-8342-5f10cfed3c07"])
+    assert result == (
+        shlex.join(["env", f"HOME={tmp_path}", f"PI_CODING_AGENT_DIR={agent}", str(exe_path), "--resume", str(native)]),
+        str(cwd),
+    )
+    assert resources_module._omp_recovery_metadata(123, ["sh", "-c", "omp"]) is None
+
+
+def test_codex_and_codex_local_compute_fabric_and_post_resume_flags(tmp_path, monkeypatch):
+    import sqlite3
+
+    session_id = "01a2a93d-3087-7bd1-a1a5-2ee13943b57c"
+    proc = tmp_path / "proc"
+    pid_dir = proc / "200"
+    (pid_dir / "fd").mkdir(parents=True)
+    cl_home = tmp_path / "cl-home"
+    (cl_home / "thread-writer-locks").mkdir(parents=True)
+    lock = cl_home / "thread-writer-locks" / f"{session_id}.lock"
+    lock.write_text("")
+    (pid_dir / "fd" / "49").symlink_to(lock)
+    (pid_dir / "environ").write_bytes(
+        (
+            f"CODEX_HOME={cl_home}\0"
+            f"CODEX_LOCAL_ROOT={resources_module._CODEX_LOCAL_ROOT}\0"
+            "HOME=/home/arch\0"
+        ).encode()
+    )
+    fake_bin = tmp_path / "codex-local"
+    fake_bin.write_text("#!/bin/sh\n")
+    fake_bin.chmod(0o700)
+    fake_noskill = tmp_path / "codex-local-no-skill"
+    fake_noskill.write_text("#!/bin/sh\n")
+    fake_noskill.chmod(0o700)
+
+    cl_argv = (
+        f"{resources_module._CODEX_LOCAL_ROOT}/native/bin/codex",
+        "-C", "/workspace/target",
+        "--no-daemon",
+        "-c", f'sqlite_home="{cl_home}"',
+        "-c", 'history.persistence="save-all"',
+        "-c", 'mcp_servers.compute_fabric.required=false',
+        "-c", 'shell_environment_policy.set.COMPUTE_FABRIC_NATIVE_WRAPPED="1"',
+        "-c", 'model="DeepSeek-V4.1-Flash-1214-DERISKED-FP8"',
+        "-c", 'model_context_window=278528',
+        "resume",
+        "--dangerously-bypass-approvals-and-sandbox",
+        session_id,
+    )
+    monkeypatch.setattr(resources_module, "_PROC", str(proc))
+    monkeypatch.setattr(resources_module, "_CODEX_LOCAL_BIN", fake_bin)
+    monkeypatch.setattr(resources_module, "_CODEX_LOCAL_NO_SKILL_BIN", fake_noskill)
+    monkeypatch.setattr(resources_module, "_process_cwd", lambda _: "/workspace/target")
+    monkeypatch.setattr(resources_module, "process_tree", lambda _: [100, 200])
+    monkeypatch.setattr(resources_module, "_process_argv", lambda p: ("/bin/bash",) if p == 100 else cl_argv)
+    monkeypatch.setattr(resources_module, "_parse_stat", lambda p: {"tty_nr": 5, "pgrp": 200, "tpgid": 200, "starttime": 77})
+
+    # Resumed codex-local with post-resume flag and Compute Fabric decoration.
+    checks = []
+    assert resources_module.observe_recovery_metadata(100, owner_callback=checks.append) == (
+        True,
+        f"{fake_bin} --dangerously-bypass-approvals-and-sandbox resume {session_id}",
+        "/workspace/target",
+    )
+    assert len(checks) == 1 and checks[0]()
+
+    # Fresh codex-local --yolo with UNPERSISTED writer lock must NOT emit resume <uuid>.
+    fresh_argv = (
+        f"{resources_module._CODEX_LOCAL_ROOT}/native/bin/codex",
+        "--no-daemon",
+        "-c", f'sqlite_home="{cl_home}"',
+        "-c", 'model="DeepSeek-V4.1-Flash-1214-DERISKED-FP8"',
+        "--yolo",
+    )
+    monkeypatch.setattr(resources_module, "_process_argv", lambda p: ("/bin/bash",) if p == 100 else fresh_argv)
+    assert resources_module.observe_recovery_metadata(100) == (
+        True,
+        f"{fake_bin} --yolo",
+        "/workspace/target",
+    )
+
+    # Once the thread row is persisted in state_5.sqlite, writer lock upgrades to exact resume UUID.
+    with sqlite3.connect(cl_home / "state_5.sqlite") as db:
+        db.execute("CREATE TABLE threads(id TEXT PRIMARY KEY)")
+        db.execute("INSERT INTO threads VALUES (?)", (session_id,))
+        db.commit()
+    assert resources_module.observe_recovery_metadata(100) == (
+        True,
+        f"{fake_bin} --yolo resume {session_id}",
+        "/workspace/target",
+    )
+
+    # Unknown -c key (secret) must still be rejected.
+    bad_argv = (
+        f"{resources_module._CODEX_LOCAL_ROOT}/native/bin/codex",
+        "-c", "api_key=secret",
+        "--yolo",
+    )
+    monkeypatch.setattr(resources_module, "_process_argv", lambda p: ("/bin/bash",) if p == 100 else bad_argv)
+    assert resources_module.observe_recovery_metadata(100) == (True, None, None)
+
+    # Global codex with Compute Fabric flags and post-resume flag.
+    global_argv = (
+        "/opt/openai/codex",
+        "-c", 'mcp_servers.compute_fabric.required=false',
+        "-c", 'shell_environment_policy.set.COMPUTE_FABRIC_NATIVE_WRAPPED="1"',
+        "--no-daemon",
+        "--cd", "/workspace/target",
+        "resume",
+        "--dangerously-bypass-approvals-and-sandbox",
+        session_id,
+    )
+    (pid_dir / "environ").write_bytes(b"CODEX_HOME=/warp/codex\0HOME=/home/arch\0")
+    monkeypatch.setattr(resources_module, "_process_argv", lambda p: ("/bin/bash",) if p == 100 else global_argv)
+    assert resources_module.observe_recovery_metadata(100) == (
+        True,
+        f"codex --dangerously-bypass-approvals-and-sandbox resume {session_id}",
+        "/workspace/target",
+    )
+
+
+def test_agy_opencode2_safe_tui_and_anti_wipe_guard(tmp_path, monkeypatch):
+    conv_id = "5ad6ae5f-356d-4aa7-abac-6950b06729e2"
+    subagent_id = "53fb86e6-3d8d-4746-99d7-661bcaccd692"
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for name in ("agy-shayanfromiisc", "agy", "opencode2", "btop"):
+        p = bin_dir / name
+        p.write_text("#!/bin/sh\n")
+        p.chmod(0o700)
+
+    proc = tmp_path / "proc"
+    app_data = tmp_path / "antigravity-cli"
+    (app_data / "presence").mkdir(parents=True)
+    lock = app_data / "presence" / f"{conv_id}.lock"
+    lock.write_text("")
+    sub_db = tmp_path / f"{subagent_id}.db"
+    sub_db.write_text("")
+
+    agy_fd = proc / "300" / "fd"
+    agy_fd.mkdir(parents=True)
+    (agy_fd / "76").symlink_to(lock)
+    (agy_fd / "105").symlink_to(sub_db)
+    (proc / "300" / "environ").write_bytes(
+        f"AGY_ACCOUNT_SLOT=shayanfromiisc\0ANTIGRAVITY_APP_DATA_DIR={app_data}\0".encode()
+    )
+
+    monkeypatch.setattr(resources_module, "_PROC", str(proc))
+    monkeypatch.setattr(resources_module, "_LOCAL_BIN_DIR", bin_dir)
+    monkeypatch.setattr(resources_module, "_OPENCODE2_BIN", bin_dir / "opencode2")
+    monkeypatch.setattr(resources_module, "_process_cwd", lambda _: "/warp/work")
+    monkeypatch.setattr(resources_module, "_parse_stat", lambda p: {"tty_nr": 9, "pgrp": p, "tpgid": p, "starttime": 55, "ppid": 100})
+
+    # Bare AGY with presence lock (ignoring subagent .db) and explicit non-default model (never -i prompt).
+    monkeypatch.setattr(resources_module, "process_tree", lambda _: [100, 300])
+    monkeypatch.setattr(
+        resources_module,
+        "_process_argv",
+        lambda p: ("/bin/bash",) if p == 100 else ("/home/arch/.local/libexec/agy-native-original", "--model", "Gemini 4 Neon (XHigh)", "-i", "secret prompt"),
+    )
+    assert resources_module.observe_recovery_metadata(100) == (
+        True,
+        f"{bin_dir / 'agy-shayanfromiisc'} --model 'Gemini 4 Neon (XHigh)' --conversation={conv_id}",
+        "/warp/work",
+    )
+
+    # OpenCode2 interactive TUI with -s session ID vs non-interactive serve/run.
+    monkeypatch.setattr(
+        resources_module,
+        "_process_argv",
+        lambda p: ("/bin/bash",) if p == 100 else ("python3", "/home/arch/.local/libexec/opencode-osc52-relay", "--standalone", "-s", "ses_d59f681bcffeZ351TNmkyA1gn7"),
+    )
+    assert resources_module.observe_recovery_metadata(100) == (
+        True,
+        f"{bin_dir / 'opencode2'} -s ses_d59f681bcffeZ351TNmkyA1gn7",
+        "/warp/work",
+    )
+    monkeypatch.setattr(
+        resources_module,
+        "_process_argv",
+        lambda p: ("/bin/bash",) if p == 100 else ("/opt/opencode.exe", "serve", "--stdio", "--port", "0"),
+    )
+    assert resources_module.observe_recovery_metadata(100) == (True, None, None)
+
+    # Safe interactive TUI (btop bare -> preserved; btop with args -> ignored).
+    monkeypatch.setattr(resources_module, "_process_exe", lambda p: str(bin_dir / "btop") if p == 300 else None)
+    monkeypatch.setattr(
+        resources_module,
+        "_process_argv",
+        lambda p: ("/bin/bash",) if p == 100 else ("btop",),
+    )
+    assert resources_module.observe_recovery_metadata(100) == (True, str(bin_dir / "btop"), "/warp/work")
+    monkeypatch.setattr(
+        resources_module,
+        "_process_argv",
+        lambda p: ("/bin/bash",) if p == 100 else ("btop", "--bad-flag"),
+    )
+    assert resources_module.observe_recovery_metadata(100) == (True, None, None)
+
+    # Anti-wipe startup guard: booting launcher wrapper returns (False, None, None).
+    monkeypatch.setattr(
+        resources_module,
+        "_process_argv",
+        lambda p: ("/bin/bash",) if p == 100 else ("bash", "/warp/projects/softwares/codex-local/src/helpers/codex-contained-user.sh", "--yolo"),
+    )
+    assert resources_module.observe_recovery_metadata(100) == (False, None, None)
+
+    # Specificity checks for all app families.
+    from termdeck.session_recipe import recovery_command_specificity
+
+    assert recovery_command_specificity("/home/arch/.local/bin/codex-local --yolo resume 01a2a93d-3087-7bd1-a1a5-2ee13943b57c") == 3
+    assert recovery_command_specificity("/home/arch/.local/bin/codex-local --yolo") == 1
+    assert recovery_command_specificity("/home/arch/.local/bin/opencode2 -s ses_d59f681bcffeZ351TNmkyA1gn7") == 3
+    assert recovery_command_specificity("/home/arch/.local/bin/opencode2") == 1
+    assert recovery_command_specificity(f"/home/arch/.local/bin/agy-shayanfromiisc --conversation={conv_id}") == 3
+    assert recovery_command_specificity("/home/arch/.local/bin/agy-shayanfromiisc") == 1

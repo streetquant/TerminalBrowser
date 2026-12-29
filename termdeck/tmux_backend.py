@@ -1490,7 +1490,7 @@ class TmuxBackend:
             frontier = [root_pid]
             seen = {root_pid}
             depth = 0
-            while frontier and depth < 3 and len(nodes) < 32:
+            while frontier and depth < 5 and len(nodes) < 32:
                 next_frontier: list[int] = []
                 for cur in frontier:
                     try:
@@ -1527,10 +1527,10 @@ class TmuxBackend:
         if "resume" not in parts:
             return None
         index = parts.index("resume")
-        if index + 2 != len(parts):
+        positional = [tok.strip() for tok in parts[index + 1 :] if not tok.startswith("-")]
+        if len(positional) != 1:
             return None
-        candidate = parts[index + 1].strip()
-        return candidate or None
+        return positional[0] or None
 
     @staticmethod
     def _state_db_columns(connection: sqlite3.Connection, table: str) -> list[str]:
@@ -6100,9 +6100,14 @@ class TmuxBackend:
         if not raw:
             return None
         try:
-            command = safe_codex_recovery_command(shlex.split(raw))
+            raw_parts = shlex.split(raw)
         except ValueError:
             return None
+        if not raw_parts:
+            return None
+        if Path(raw_parts[0]).name.casefold() in {"codex-local", "codex-local-no-skill"}:
+            return None
+        command = safe_codex_recovery_command(raw_parts)
         if command is None:
             return None
         try:
