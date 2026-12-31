@@ -228,3 +228,123 @@ test('hello advertises flow control and rendered output emits paint-paced flow c
  assert.equal(f.ws.sent.filter(x=>x.type==='flow').length,2,'stale generation write must not emit flow ack');
  f.mount.dispose();
 });
+
+test('proposeDimensions schedules server resize without prematurely mutating xterm grid',async()=>{
+ let now=0,next=0,proposed={cols:80,rows:24},layout,fitCalls=0,resizeCalls=0,fitGridCalls=[];
+ const timers=new Map(),sockets=[];
+ const timeout=(fn,ms=0)=>{timers.set(++next,{fn,at:now+ms});return next};
+ function advance(ms){const end=now+ms;for(;;){const due=[...timers].filter(([,t])=>t.at<=end).sort((a,b)=>a[1].at-b[1].at)[0];if(!due)break;timers.delete(due[0]);now=due[1].at;due[1].fn()}now=end}
+ class Socket{static OPEN=1;static CONNECTING=0;constructor(){this.readyState=0;this.bufferedAmount=0;this.events={};this.sent=[];sockets.push(this)}addEventListener(n,f){(this.events[n]||=[]).push(f)}emit(n,v){for(const f of this.events[n]||[])f(v)}send(v){this.sent.push(typeof v==='string'?JSON.parse(v):v)}close(){this.readyState=3}}
+ class Element{constructor(){this.dataset={};this.hidden=false;this.textContent='';this.clientWidth=800;this.clientHeight=400}addEventListener(){}setAttribute(){}contains(){return false}append(){}before(){}remove(){}replaceChildren(){}}
+ const host=new Element(),status=new Element(),overlay=new Element();
+ const api={terminal:{cols:80,rows:24,blur(){},resize(c,r){resizeCalls++;this.cols=c;this.rows=r},refresh(){}},
+  fit(){fitCalls++;return {...proposed}},proposeDimensions:()=>({...proposed}),dimensions:()=>({cols:api.terminal.cols,rows:api.terminal.rows}),
+  fitGrid(c,r){fitGridCalls.push({cols:c,rows:r});api.terminal.cols=c;api.terminal.rows=r},reset(){},write(_b,done){done()},onData(){},focus(){},dispose(){},activateWebgl(){}};
+ const window={fetch:async()=>({ok:false,status:404}),TermDeckTerminal:{createTerminal(_h,opts){layout=opts.onLayoutChange;return api}},T1000UI:{preferences:()=>({})},
+  T1000TerminalCopy:{install:()=>()=>{}},T1000TerminalScroll:{install:()=>({isWheelInput:()=>false,dispose(){}})},
+  setTimeout:timeout,clearTimeout:id=>timers.delete(id),requestAnimationFrame:fn=>timeout(fn,16),cancelAnimationFrame:id=>timers.delete(id),
+  setInterval:()=>++next,clearInterval(){},addEventListener(){},removeEventListener(){},navigator:{onLine:true},location:{protocol:'http:',host:'fixture'}};
+ const document={createElement:()=>new Element(),visibilityState:'visible',hidden:false,body:new Element(),addEventListener(){},removeEventListener(){},hasFocus:()=>false};
+ vm.runInNewContext(source,{window,document,WebSocket:Socket,ResizeObserver:class{observe(){}disconnect(){}},Uint8Array,ArrayBuffer,TextEncoder,DataView,Map,Date,URLSearchParams});
+ const mount=window.T1000TerminalSession.mount('fixture','td-propose',host,status,overlay,{appPath:s=>s,isRecord:v=>v&&typeof v==='object',nonNegativeInteger:v=>v,errorMessage:e=>e.message});
+ const ws=sockets[0];ws.readyState=1;ws.emit('open',{});
+ const control={schema:'termdeck.terminal-control.v1',mine:true,epoch:1,next_sequence:1};
+ ws.emit('message',{data:JSON.stringify({type:'ready',geometry:{cols:80,rows:24},control})});
+ const fitsAfterReady=fitCalls;
+ proposed={cols:145,rows:46};
+ layout();
+ assert.equal(fitCalls,fitsAfterReady,'fitViewport must not call fit() when proposeDimensions is available');
+ assert.equal(resizeCalls,0,'terminal.resize must not run before server reset');
+ assert.equal(api.terminal.cols,80,'xterm stays pinned at canonical geometry until reset');
+ advance(100);
+ const resizes=ws.sent.filter(x=>x.type==='resize');
+ assert.equal(resizes.length,1);
+ assert.deepEqual(resizes[0],{type:'resize',cols:145,rows:46});
+ mount.dispose();
+});
+
+test('external shrink still allows re-requesting viewport width while clamped replies do not loop',async()=>{
+ let now=0,next=0,proposed={cols:145,rows:46},layout;
+ const timers=new Map(),sockets=[];
+ const timeout=(fn,ms=0)=>{timers.set(++next,{fn,at:now+ms});return next};
+ function advance(ms){const end=now+ms;for(;;){const due=[...timers].filter(([,t])=>t.at<=end).sort((a,b)=>a[1].at-b[1].at)[0];if(!due)break;timers.delete(due[0]);now=due[1].at;due[1].fn()}now=end}
+ class Socket{static OPEN=1;static CONNECTING=0;constructor(){this.readyState=0;this.bufferedAmount=0;this.events={};this.sent=[];sockets.push(this)}addEventListener(n,f){(this.events[n]||=[]).push(f)}emit(n,v){for(const f of this.events[n]||[])f(v)}send(v){this.sent.push(typeof v==='string'?JSON.parse(v):v)}close(){this.readyState=3}}
+ class Element{constructor(){this.dataset={};this.hidden=false;this.textContent='';this.clientWidth=1200;this.clientHeight=700}addEventListener(){}setAttribute(){}contains(){return false}append(){}before(){}remove(){}replaceChildren(){}}
+ const host=new Element(),status=new Element(),overlay=new Element();
+ const api={terminal:{cols:145,rows:46,blur(){},resize(){},refresh(){}},
+  fit:()=>({...proposed}),proposeDimensions:()=>({...proposed}),dimensions:()=>({cols:145,rows:46}),
+  fitGrid(){},reset(){},write(_b,done){done()},onData(){},focus(){},dispose(){},activateWebgl(){}};
+ const window={fetch:async()=>({ok:false,status:404}),TermDeckTerminal:{createTerminal(_h,opts){layout=opts.onLayoutChange;return api}},T1000UI:{preferences:()=>({})},
+  T1000TerminalCopy:{install:()=>()=>{}},T1000TerminalScroll:{install:()=>({isWheelInput:()=>false,dispose(){}})},
+  setTimeout:timeout,clearTimeout:id=>timers.delete(id),requestAnimationFrame:fn=>timeout(fn,16),cancelAnimationFrame:id=>timers.delete(id),
+  setInterval:()=>++next,clearInterval(){},addEventListener(){},removeEventListener(){},navigator:{onLine:true},location:{protocol:'http:',host:'fixture'}};
+ const document={createElement:()=>new Element(),visibilityState:'visible',hidden:false,body:new Element(),addEventListener(){},removeEventListener(){},hasFocus:()=>false};
+ vm.runInNewContext(source,{window,document,WebSocket:Socket,ResizeObserver:class{observe(){}disconnect(){}},Uint8Array,ArrayBuffer,TextEncoder,DataView,Map,Date,URLSearchParams});
+ const mount=window.T1000TerminalSession.mount('fixture','td-clamp',host,status,overlay,{appPath:s=>s,isRecord:v=>v&&typeof v==='object',nonNegativeInteger:v=>v,errorMessage:e=>e.message});
+ const ws=sockets[0];ws.readyState=1;ws.emit('open',{});
+ const control={schema:'termdeck.terminal-control.v1',mine:true,epoch:1,next_sequence:1};
+ ws.emit('message',{data:JSON.stringify({type:'ready',geometry:{cols:145,rows:46},control})});
+ // External client shrinks tmux pane while resizeInFlight is false.
+ ws.emit('message',{data:JSON.stringify({type:'reset',geometry:{cols:100,rows:46}})});
+ ws.emit('message',{data:JSON.stringify({type:'resynced',geometry:{cols:100,rows:46},control})});
+ await tick();
+ // Even though lastViewportGeometry was 145x46, layout change must request 145x46 again.
+ layout();
+ advance(100);
+ let resizes=ws.sent.filter(x=>x.type==='resize');
+ assert.equal(resizes.length,1);
+ assert.deepEqual(resizes[0],{type:'resize',cols:145,rows:46});
+ // Server clamps the in-flight resize to 120x46 (another client constrains tmux).
+ ws.emit('message',{data:JSON.stringify({type:'resynced',geometry:{cols:120,rows:46},control})});
+ await tick();
+ // Stray layout notification with same 145x46 viewport must not trigger an endless resize loop.
+ layout();
+ advance(200);
+ assert.equal(ws.sent.filter(x=>x.type==='resize').length,1);
+ mount.dispose();
+});
+
+test('resynced serializes fitCanonical on outputChain instead of racing ahead of pending reset',async()=>{
+ let now=0,next=0;
+ const timers=new Map(),sockets=[],events=[],callbacks=[];
+ const timeout=(fn,ms=0)=>{timers.set(++next,{fn,at:now+ms});return next};
+ function advance(ms){const end=now+ms;for(;;){const due=[...timers].filter(([,t])=>t.at<=end).sort((a,b)=>a[1].at-b[1].at)[0];if(!due)break;timers.delete(due[0]);now=due[1].at;due[1].fn()}now=end}
+ class Socket{static OPEN=1;static CONNECTING=0;constructor(){this.readyState=0;this.bufferedAmount=0;this.events={};this.sent=[];sockets.push(this)}addEventListener(n,f){(this.events[n]||=[]).push(f)}emit(n,v){for(const f of this.events[n]||[])f(v)}send(v){this.sent.push(typeof v==='string'?JSON.parse(v):v)}close(){this.readyState=3}}
+ class Element{constructor(){this.dataset={};this.hidden=false;this.textContent='';this.clientWidth=800;this.clientHeight=400}addEventListener(){}setAttribute(){}contains(){return false}append(){}before(){}remove(){}replaceChildren(){}}
+ const host=new Element(),status=new Element(),overlay=new Element();
+ const api={terminal:{cols:80,rows:24,blur(){},resize(){},refresh(){}},
+  fit:()=>({cols:80,rows:24}),proposeDimensions:()=>({cols:80,rows:24}),dimensions:()=>({cols:80,rows:24}),
+  fitGrid(c,r){events.push(`fitGrid:${c}x${r}`)},reset(){events.push('reset')},
+  write(bytes,done){events.push(`write:${bytes.length}`);callbacks.push(done)},onData(){},focus(){},dispose(){},activateWebgl(){}};
+ const window={fetch:async()=>({ok:false,status:404}),TermDeckTerminal:{createTerminal:()=>api},T1000UI:{preferences:()=>({})},
+  T1000TerminalCopy:{install:()=>()=>{}},T1000TerminalScroll:{install:()=>({isWheelInput:()=>false,dispose(){}})},
+  setTimeout:timeout,clearTimeout:id=>timers.delete(id),requestAnimationFrame:fn=>timeout(fn,16),cancelAnimationFrame:id=>timers.delete(id),
+  setInterval:()=>++next,clearInterval(){},addEventListener(){},removeEventListener(){},navigator:{onLine:true},location:{protocol:'http:',host:'fixture'}};
+ const document={createElement:()=>new Element(),visibilityState:'visible',hidden:false,body:new Element(),addEventListener(){},removeEventListener(){},hasFocus:()=>false};
+ vm.runInNewContext(source,{window,document,WebSocket:Socket,ResizeObserver:class{observe(){}disconnect(){}},Uint8Array,ArrayBuffer,TextEncoder,DataView,Map,Date,URLSearchParams});
+ const mount=window.T1000TerminalSession.mount('fixture','td-order',host,status,overlay,{appPath:s=>s,isRecord:v=>v&&typeof v==='object',nonNegativeInteger:v=>v,errorMessage:e=>e.message});
+ const ws=sockets[0];ws.readyState=1;ws.emit('open',{});
+ const control={schema:'termdeck.terminal-control.v1',mine:true,epoch:1,next_sequence:1};
+ ws.emit('message',{data:JSON.stringify({type:'ready',geometry:{cols:80,rows:24},control})});
+ events.length=0;
+ // Start an in-flight write on outputChain before reset + replay + resynced arrive.
+ ws.emit('message',{data:new ArrayBuffer(12)});
+ await tick();
+ assert.deepEqual(events,['write:12']);
+ ws.emit('message',{data:JSON.stringify({type:'reset',geometry:{cols:120,rows:40}})});
+ ws.emit('message',{data:new ArrayBuffer(64)});
+ ws.emit('message',{data:JSON.stringify({type:'resynced',geometry:{cols:120,rows:40},control})});
+ // fitGrid for 120x40 must NOT have fired synchronously while write:12 is still parsing.
+ assert.deepEqual(events,['write:12']);
+ callbacks.shift()();
+ await tick();
+ await tick();
+ assert.equal(events[0],'write:12');
+ assert.equal(events[1],'fitGrid:120x40');
+ assert.equal(events[2],'reset');
+ assert.ok(events.includes('write:64'));
+ assert.ok(events.indexOf('reset')<events.indexOf('write:64'));
+ callbacks.shift()?.();
+ await tick();
+ mount.dispose();
+});

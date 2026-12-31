@@ -125,6 +125,8 @@ window.T1000TerminalSession = (() => {
     let outputWrites = 0;
     let canonicalGeometry = null;
     let lastViewportGeometry = null;
+    let lastSentResize = null;
+    let resetPending = false;
     let lastActiveSize = null;
     let needsFitOnActivate = false;
     let focusRequested = false;
@@ -342,6 +344,7 @@ window.T1000TerminalSession = (() => {
         if (!pendingResize || resizeInFlight || !active || !ready || !mine || !socketOpen()) return;
         if (sendJson({ type: "resize", ...pendingResize })) {
           lastViewportGeometry = pendingResize;
+          lastSentResize = pendingResize;
           pendingResize = null;
           resizeInFlight = true;
         } else scheduleViewportResize();
@@ -353,6 +356,14 @@ window.T1000TerminalSession = (() => {
       viewportResizeTimer = 0;
       pendingResize = null;
       resizeInFlight = false;
+      lastSentResize = null;
+    }
+
+    function measureViewport() {
+      if (typeof terminalApi.proposeDimensions === "function") {
+        return terminalApi.proposeDimensions();
+      }
+      return terminalApi.fit();
     }
 
     function fitViewport() {
@@ -360,16 +371,23 @@ window.T1000TerminalSession = (() => {
       if (canonicalGeometry && !mine) {
         return terminalApi.fitGrid(canonicalGeometry.cols, canonicalGeometry.rows);
       }
-      const dimensions = boundedGeometry(terminalApi.fit());
-      if (ready && mine && socketOpen()) {
-        pendingResize = !lastViewportGeometry
-          || lastViewportGeometry.cols !== dimensions.cols
-          || lastViewportGeometry.rows !== dimensions.rows ? dimensions : null;
-        // Dragging a sidebar used to send a full history replay per frame.
-        // Fit locally immediately; publish the settled grid once and retain
-        // only the newest geometry while the previous request is in flight.
+      if (ready && mine && socketOpen() && canonicalGeometry) {
+        const proposed = measureViewport();
+        const dimensions = proposed ? boundedGeometry(proposed) : canonicalGeometry;
+        const differsFromCanonical = canonicalGeometry.cols !== dimensions.cols
+          || canonicalGeometry.rows !== dimensions.rows;
+        const alreadyRequested = lastSentResize
+          && lastSentResize.cols === dimensions.cols
+          && lastSentResize.rows === dimensions.rows;
+        pendingResize = (differsFromCanonical && !alreadyRequested) ? dimensions : null;
+        // Keep xterm pinned to canonicalGeometry until the server's resize/resync
+        // commits so normal-screen TUI redraws never wrap at a mismatched width.
         scheduleViewportResize();
+        return dimensions;
       }
+      const dimensions = boundedGeometry(
+        canonicalGeometry ? (measureViewport() || canonicalGeometry) : terminalApi.fit(),
+      );
       return dimensions;
     }
 
@@ -422,7 +440,10 @@ window.T1000TerminalSession = (() => {
       controlEpoch = epoch;
       mine = value.mine === true;
       if (!mine) clearViewportResize();
-      else if (!previouslyMine && ready) resizeViewport();
+      else if (!previouslyMine && ready) {
+        lastSentResize = null;
+        resizeViewport();
+      }
       if (changedLease) discardAmbiguousInput("Terminal control generation changed while input was pending.");
       const remoteNext = remoteNextSequence(value);
       if (remoteNext !== null) {
@@ -805,9 +826,11 @@ window.T1000TerminalSession = (() => {
       outputBackpressured = false;
       cancelFlowAckTimer();
       ackedFlowBytes = 0;
+      resetPending = true;
       const generation = outputGeneration;
       outputChain = outputChain.then(() => {
         if (!disposed && generation === outputGeneration) {
+          resetPending = false;
           canonicalGeometry = geometry;
           fitCanonical(geometry);
           terminalApi.reset();
@@ -872,7 +895,16 @@ window.T1000TerminalSession = (() => {
     function finishReady(event) {
       const geometry = requiredGeometry(event.geometry);
       canonicalGeometry = geometry;
-      fitCanonical(geometry);
+      if (resetPending || outputWrites > 0 || outputBytes > 0) {
+        const generation = outputGeneration;
+        outputChain = outputChain.then(() => {
+          if (!disposed && generation === outputGeneration && canonicalGeometry) {
+            fitCanonical(canonicalGeometry);
+          }
+        });
+      } else {
+        fitCanonical(geometry);
+      }
       applyControl(event.control, true);
       lastPongAt = Date.now();
       window.clearTimeout(stableTimer);
@@ -912,7 +944,11 @@ window.T1000TerminalSession = (() => {
         return;
       }
       if (event.type === "ready" || event.type === "resynced") {
+        const wasResizeInFlight = resizeInFlight;
         resizeInFlight = false;
+        if (!wasResizeInFlight) {
+          lastSentResize = null;
+        }
         finishReady(event);
         flushTerminalOutput();
         return;
@@ -986,7 +1022,11 @@ window.T1000TerminalSession = (() => {
         return;
       }
       const hasBox = host.clientWidth > 0 && host.clientHeight > 0;
-      const dimensions = boundedGeometry((active || hasBox) ? terminalApi.fit() : lastViewportGeometry || terminalApi.dimensions());
+      const dimensions = boundedGeometry(
+        (active || hasBox)
+          ? (canonicalGeometry ? (measureViewport() || canonicalGeometry) : terminalApi.fit())
+          : lastViewportGeometry || terminalApi.dimensions(),
+      );
       lastViewportGeometry = dimensions;
       const hello = { type: "hello", cols: dimensions.cols, rows: dimensions.rows, flow: true };
       if (!active) hello.warm = true;
@@ -1028,7 +1068,9 @@ window.T1000TerminalSession = (() => {
       lastSentHover = null;
       ackedFlowBytes = 0;
       setStatus("Connecting…", "connecting");
-      lastViewportGeometry = boundedGeometry(terminalApi.fit());
+      lastViewportGeometry = boundedGeometry(
+        canonicalGeometry ? (measureViewport() || canonicalGeometry) : terminalApi.fit(),
+      );
       const generation = socketGeneration + 1;
       socketGeneration = generation;
       const candidate = new WebSocket(streamUrl(), "termdeck.terminal.v1");
@@ -1226,8 +1268,9 @@ window.T1000TerminalSession = (() => {
           || host.clientHeight !== lastActiveSize.h;
         if (sizeChanged || needsFitOnActivate) {
           needsFitOnActivate = false;
-          resizeViewport();
           if (canonicalGeometry) fitCanonical(canonicalGeometry);
+          lastSentResize = null;
+          resizeViewport();
           terminalApi.terminal.refresh(0, terminalApi.terminal.rows - 1);
         }
         if (outputBytes > 0) flushTerminalOutput();
@@ -1243,6 +1286,7 @@ window.T1000TerminalSession = (() => {
           return;
         }
         disposed = true;
+        resetPending = false;
         archiveRequest += 1;
         clearViewportResize();
         observer.disconnect();

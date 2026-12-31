@@ -248,6 +248,14 @@ export function createTerminal(element, options = {}) {
     }
     return dimensions;
   };
+  const proposeDimensions = () => {
+    const preferredFontSize = Number.isFinite(options.fontSize)
+      ? options.fontSize : DEFAULT_FONT_SIZE;
+    if (terminal.options.fontSize !== preferredFontSize) {
+      terminal.options.fontSize = preferredFontSize;
+    }
+    return proposedDimensions();
+  };
   const fit = () => {
     // A viewer may have reduced the font to show a larger canonical grid.
     // A browser writer measures its own viewport at the selected font size.
@@ -457,6 +465,7 @@ export function createTerminal(element, options = {}) {
     terminal,
     fit,
     fitGrid,
+    proposeDimensions,
     dimensions() {
       return { cols: terminal.cols, rows: terminal.rows };
     },

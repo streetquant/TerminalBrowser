@@ -1597,11 +1597,34 @@ async fn run_terminal_socket_inner(
                                             },
                                         )
                                         .await?;
+                                        if flow_collapsed && !output_paused {
+                                            output_buf.clear();
+                                            output_flush_deadline = None;
+                                            sync_tracker.reset_sync();
+                                            flow_collapsed = false;
+                                            in_flight_output_bytes = 0;
+                                            output_window_bytes = FLOW_INITIAL_WINDOW_BYTES;
+                                            oldest_unacked_at = None;
+                                            let (resynced_geometry, resynced_alt) =
+                                                send_sink_resync(
+                                                    cx,
+                                                    socket,
+                                                    &mut control,
+                                                    &control_view,
+                                                    viewport_geometry,
+                                                    journal.as_ref(),
+                                                    &auth,
+                                                    &context,
+                                                )
+                                                .await?;
+                                            geometry = resynced_geometry;
+                                            sync_tracker.set_alt_screen(resynced_alt);
+                                        }
                                         continue;
                                     }
                                     control.set_writer_mode(cx, true, viewport_geometry).await?;
                                     let observed = control.current_geometry(cx).await?;
-                                    if observed != geometry {
+                                    if observed != geometry || flow_collapsed {
                                         output_buf.clear();
                                         output_flush_deadline = None;
                                         sync_tracker.reset_sync();
@@ -1921,7 +1944,9 @@ async fn run_terminal_socket_inner(
                             writer_active = control_view.mine;
                         }
                         let observed = control.current_geometry(cx).await?;
-                        if observed != geometry {
+                        if observed != geometry || (flow_collapsed && !output_paused) {
+                            output_buf.clear();
+                            output_flush_deadline = None;
                             sync_tracker.reset_sync();
                             output_paused = false;
                             flow_collapsed = false;
@@ -1996,21 +2021,47 @@ async fn run_terminal_socket_inner(
             }
             Select6::Sixth(_) => {
                 require_stream_session(&auth, &context).await?;
-                if flow_enabled
-                    && flow_collapsed
-                    && !output_paused
-                    && pending_control_op.is_none()
-                    && oldest_unacked_at.is_some_and(|sent| sent.elapsed() >= FLOW_STALL_TIMEOUT)
-                {
-                    in_flight_output_bytes = 0;
-                    oldest_unacked_at = None;
-                    let (barrier, rx) = control.begin_fast_visible_repaint(cx).await?;
-                    pending_control_op = Some(PendingControlOp::Repaint {
-                        barrier,
-                        barrier_seen: false,
-                        rx,
-                        deadline: control.command_timeout_deadline(),
-                    });
+                match decide_flow_stall_action(FlowStallState {
+                    flow_enabled,
+                    flow_collapsed,
+                    output_paused,
+                    has_pending_control_op: pending_control_op.is_some(),
+                    has_buffered_output: !output_buf.is_empty(),
+                    in_flight_output_bytes,
+                    output_window_bytes,
+                    oldest_unacked_elapsed: oldest_unacked_at.map(|sent| sent.elapsed()),
+                }) {
+                    FlowStallAction::None => {}
+                    FlowStallAction::RepaintCollapsed => {
+                        in_flight_output_bytes = 0;
+                        oldest_unacked_at = None;
+                        let (barrier, rx) = control.begin_fast_visible_repaint(cx).await?;
+                        pending_control_op = Some(PendingControlOp::Repaint {
+                            barrier,
+                            barrier_seen: false,
+                            rx,
+                            deadline: control.command_timeout_deadline(),
+                        });
+                    }
+                    FlowStallAction::FlushStalledBuffer => {
+                        in_flight_output_bytes = 0;
+                        oldest_unacked_at = None;
+                        output_flush_deadline = None;
+                        let sent = flush_output_buffer(
+                            cx,
+                            socket,
+                            &mut output_buf,
+                            journal.as_ref(),
+                            &auth,
+                            &context,
+                        )
+                        .await?;
+                        if sent > 0 {
+                            oldest_unacked_at = Some(Instant::now());
+                            in_flight_output_bytes = sent;
+                        }
+                        next_pace_time = advance_pace_time(wall_now());
+                    }
                 }
             }
         }
@@ -2040,6 +2091,44 @@ fn adjust_flow_window(current: usize, ack_elapsed_ms: u128) -> usize {
     } else {
         current
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum FlowStallAction {
+    None,
+    RepaintCollapsed,
+    FlushStalledBuffer,
+}
+
+struct FlowStallState {
+    flow_enabled: bool,
+    flow_collapsed: bool,
+    output_paused: bool,
+    has_pending_control_op: bool,
+    has_buffered_output: bool,
+    in_flight_output_bytes: usize,
+    output_window_bytes: usize,
+    oldest_unacked_elapsed: Option<Duration>,
+}
+
+fn decide_flow_stall_action(state: FlowStallState) -> FlowStallAction {
+    if !state.flow_enabled || state.output_paused {
+        return FlowStallAction::None;
+    }
+    let stalled = state
+        .oldest_unacked_elapsed
+        .is_none_or(|elapsed| elapsed >= FLOW_STALL_TIMEOUT);
+    if state.flow_collapsed && !state.has_pending_control_op && stalled {
+        return FlowStallAction::RepaintCollapsed;
+    }
+    if !state.flow_collapsed
+        && state.has_buffered_output
+        && state.in_flight_output_bytes >= state.output_window_bytes
+        && stalled
+    {
+        return FlowStallAction::FlushStalledBuffer;
+    }
+    FlowStallAction::None
 }
 
 async fn send_output_slice<S: WsSink>(
@@ -3771,7 +3860,9 @@ fn build_replay(
         }
     }
     if history.iter().any(|line| !line.is_empty()) {
+        extend_bounded(&mut output, b"\x1b[?7h")?;
         paint_rows(&mut output, history.as_slice(), true)?;
+        extend_bounded(&mut output, b"\x1b[?7l")?;
     }
     if state.alternate {
         extend_bounded(&mut output, b"\x1b[?1049h")?;
@@ -4840,9 +4931,64 @@ mod tests {
         assert!(contains(&replay, b"\x1b[0m\r\x1b[2K\x1b[44mtail"));
         assert!(contains(
             &replay,
-            b"\r\n\x1b[0m\r\x1b[2K\x1b[48;2;30;30;30m    AAA"
+            b"\r\n\x1b[?7l\x1b[0m\r\x1b[2K\x1b[48;2;30;30;30m    AAA"
         ));
         assert!(!contains(&replay, b"\x1b[2J\x1b[H"));
+    }
+
+    #[test]
+    fn replay_enables_autowrap_for_joined_history_and_disables_for_visible() {
+        let wrapped_history = vec![b"x".repeat(140)];
+        let visible = vec![b"visible-row".to_vec()];
+        let mut state = plain_state();
+        state.history_size = 1;
+        state.wrap = true;
+        let replay = build_replay(&state, 24, wrapped_history.clone(), visible.clone())
+            .unwrap_or_else(|error| panic!("replay wrap=true: {error}"));
+        let history_pos = replay
+            .windows(10)
+            .position(|window| window == b"xxxxxxxxxx")
+            .unwrap_or_else(|| panic!("missing joined history row"));
+        let visible_pos = replay
+            .windows(11)
+            .position(|window| window == b"visible-row")
+            .unwrap_or_else(|| panic!("missing visible row"));
+        assert!(
+            contains(&replay[..history_pos], b"\x1b[?7h"),
+            "DECAWM must be enabled before joined history rows"
+        );
+        assert!(
+            contains(&replay[history_pos..visible_pos], b"\x1b[?7l"),
+            "DECAWM must be disabled before painting visible screen rows"
+        );
+        assert!(
+            contains(&replay[visible_pos..], b"\x1b[?7h"),
+            "DECAWM must be restored when pane wrap_flag is enabled"
+        );
+
+        state.wrap = false;
+        let replay_nowrap = build_replay(&state, 24, wrapped_history, visible.clone())
+            .unwrap_or_else(|error| panic!("replay wrap=false: {error}"));
+        let visible_pos_nowrap = replay_nowrap
+            .windows(11)
+            .position(|window| window == b"visible-row")
+            .unwrap_or_else(|| panic!("missing visible row in nowrap replay"));
+        assert!(
+            !contains(&replay_nowrap[visible_pos_nowrap..], b"\x1b[?7h"),
+            "DECAWM must stay disabled when pane wrap_flag is disabled"
+        );
+
+        state.history_size = 0;
+        let replay_empty = build_replay(&state, 24, Vec::new(), visible)
+            .unwrap_or_else(|error| panic!("replay empty history: {error}"));
+        let visible_pos_empty = replay_empty
+            .windows(11)
+            .position(|window| window == b"visible-row")
+            .unwrap_or_else(|| panic!("missing visible row in empty-history replay"));
+        assert!(
+            !contains(&replay_empty[..visible_pos_empty], b"\x1b[?7h"),
+            "empty history should not toggle DECAWM on before visible rows"
+        );
     }
 
     fn output_queue() -> (
@@ -5388,5 +5534,90 @@ mod tests {
         assert!(frame.ends_with(b"\x1b[?2026l"));
         assert!(frame.windows(8).any(|w| w == b"\x1b[?1049h"));
         assert!(frame.windows(8).any(|w| w == b"ECHO:Q01"));
+    }
+
+    #[test]
+    fn flow_stall_action_recovers_collapsed_and_stalled_buffers() {
+        use super::{
+            FLOW_INITIAL_WINDOW_BYTES, FLOW_STALL_TIMEOUT, FlowStallAction, FlowStallState,
+            decide_flow_stall_action,
+        };
+        use std::time::Duration;
+
+        // Drained control op with zero unacked bytes (oldest_unacked_elapsed = None)
+        // must still trigger repaint instead of deadlocking forever.
+        assert_eq!(
+            decide_flow_stall_action(FlowStallState {
+                flow_enabled: true,
+                flow_collapsed: true,
+                output_paused: false,
+                has_pending_control_op: false,
+                has_buffered_output: false,
+                in_flight_output_bytes: 0,
+                output_window_bytes: FLOW_INITIAL_WINDOW_BYTES,
+                oldest_unacked_elapsed: None,
+            }),
+            FlowStallAction::RepaintCollapsed
+        );
+
+        // Collapsed past stall timeout triggers repaint.
+        assert_eq!(
+            decide_flow_stall_action(FlowStallState {
+                flow_enabled: true,
+                flow_collapsed: true,
+                output_paused: false,
+                has_pending_control_op: false,
+                has_buffered_output: false,
+                in_flight_output_bytes: FLOW_INITIAL_WINDOW_BYTES,
+                output_window_bytes: FLOW_INITIAL_WINDOW_BYTES,
+                oldest_unacked_elapsed: Some(FLOW_STALL_TIMEOUT),
+            }),
+            FlowStallAction::RepaintCollapsed
+        );
+
+        // Collapsed before stall timeout waits for browser flow ack.
+        assert_eq!(
+            decide_flow_stall_action(FlowStallState {
+                flow_enabled: true,
+                flow_collapsed: true,
+                output_paused: false,
+                has_pending_control_op: false,
+                has_buffered_output: false,
+                in_flight_output_bytes: FLOW_INITIAL_WINDOW_BYTES,
+                output_window_bytes: FLOW_INITIAL_WINDOW_BYTES,
+                oldest_unacked_elapsed: Some(Duration::from_millis(100)),
+            }),
+            FlowStallAction::None
+        );
+
+        // Non-collapsed buffered output stalled behind full window past timeout flushes.
+        assert_eq!(
+            decide_flow_stall_action(FlowStallState {
+                flow_enabled: true,
+                flow_collapsed: false,
+                output_paused: false,
+                has_pending_control_op: false,
+                has_buffered_output: true,
+                in_flight_output_bytes: FLOW_INITIAL_WINDOW_BYTES,
+                output_window_bytes: FLOW_INITIAL_WINDOW_BYTES,
+                oldest_unacked_elapsed: Some(FLOW_STALL_TIMEOUT),
+            }),
+            FlowStallAction::FlushStalledBuffer
+        );
+
+        // Paused background tab never repaints or flushes.
+        assert_eq!(
+            decide_flow_stall_action(FlowStallState {
+                flow_enabled: true,
+                flow_collapsed: true,
+                output_paused: true,
+                has_pending_control_op: false,
+                has_buffered_output: true,
+                in_flight_output_bytes: FLOW_INITIAL_WINDOW_BYTES,
+                output_window_bytes: FLOW_INITIAL_WINDOW_BYTES,
+                oldest_unacked_elapsed: None,
+            }),
+            FlowStallAction::None
+        );
     }
 }

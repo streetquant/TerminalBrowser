@@ -1,4 +1,5 @@
 use base64::Engine as _;
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::env;
 use std::ffi::{CStr, CString};
@@ -7,6 +8,7 @@ use std::io::{self, Write};
 use std::os::fd::RawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -16,6 +18,7 @@ const PREFIX: &[u8] = b"\x1b]52;";
 const MAX_PAYLOAD_B64: usize = 4 * 1024 * 1024;
 const POLL_TIMEOUT_MS: i32 = 250;
 const IO_BUF_SIZE: usize = 65_536;
+const MAX_QUEUE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_LOG_BYTES: u64 = 5 * 1024 * 1024;
 
 const SUBCOMMANDS: &[&str] = &[
@@ -342,6 +345,52 @@ impl Drop for FinishFlag {
     }
 }
 
+fn set_nonblocking(fd: RawFd) -> Option<libc::c_int> {
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return None;
+    }
+    if (flags & libc::O_NONBLOCK) == 0 {
+        let _ = unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) };
+    }
+    Some(flags)
+}
+
+fn restore_fd_flags(fd: RawFd, saved: Option<libc::c_int>) {
+    if let Some(flags) = saved {
+        unsafe {
+            let _ = libc::fcntl(fd, libc::F_SETFL, flags);
+        }
+    }
+}
+
+fn drain_nonblocking_fd(fd: RawFd, queue: &mut VecDeque<u8>) -> bool {
+    while !queue.is_empty() {
+        let (front, _) = queue.as_slices();
+        if front.is_empty() {
+            queue.make_contiguous();
+            continue;
+        }
+        let rc = unsafe { libc::write(fd, front.as_ptr().cast(), front.len()) };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            if err.kind() == io::ErrorKind::WouldBlock {
+                return true;
+            }
+            return false;
+        }
+        if rc == 0 {
+            return false;
+        }
+        let n = usize::try_from(rc).unwrap_or(0);
+        queue.drain(..n);
+    }
+    true
+}
+
 fn write_all_fd(fd: RawFd, mut data: &[u8]) -> io::Result<()> {
     while !data.is_empty() {
         let rc = unsafe { libc::write(fd, data.as_ptr().cast(), data.len()) };
@@ -525,12 +574,21 @@ fn main() {
     install_signal(libc::SIGHUP, handle_fatal);
     install_signal(libc::SIGWINCH, handle_winch);
 
+    let saved_stdin_flags = set_nonblocking(libc::STDIN_FILENO);
+    let saved_stdout_flags = set_nonblocking(libc::STDOUT_FILENO);
+    let _ = set_nonblocking(master);
+
     let pending: Arc<Mutex<VecDeque<Arc<AtomicBool>>>> = Arc::new(Mutex::new(VecDeque::new()));
     let pending_push = Arc::clone(&pending);
 
+    let to_stdout: Rc<RefCell<VecDeque<u8>>> = Rc::new(RefCell::new(VecDeque::with_capacity(IO_BUF_SIZE)));
+    let to_stdout_cb = Rc::clone(&to_stdout);
+    let mut to_master: VecDeque<u8> = VecDeque::with_capacity(IO_BUF_SIZE);
+
     let mut parser = Osc52Tapper::new(
-        |chunk: &[u8]| {
-            let _ = write_all_fd(libc::STDOUT_FILENO, chunk);
+        move |chunk: &[u8]| {
+            let mut q = to_stdout_cb.borrow_mut();
+            q.extend(chunk);
         },
         move |payload: Vec<u8>| {
             spawn_clipboard_push(payload, &pending_push);
@@ -538,6 +596,8 @@ fn main() {
     );
 
     let mut stdin_open = true;
+    let mut stdout_open = true;
+    let mut master_eof = false;
     let mut exit_code: i32 = 0;
     let mut exited = false;
     let mut buf = [0u8; IO_BUF_SIZE];
@@ -545,6 +605,8 @@ fn main() {
     loop {
         let fatal = GOT_FATAL_SIG.load(Ordering::SeqCst);
         if fatal != 0 {
+            restore_fd_flags(libc::STDIN_FILENO, saved_stdin_flags);
+            restore_fd_flags(libc::STDOUT_FILENO, saved_stdout_flags);
             restore_termios(libc::STDIN_FILENO, &saved_attrs);
             unsafe {
                 libc::kill(pid, libc::SIGHUP);
@@ -577,20 +639,61 @@ fn main() {
             }
         }
 
+        // Opportunistic non-blocking drain before polling.
+        if stdout_open && !to_stdout.borrow().is_empty() {
+            if !drain_nonblocking_fd(libc::STDOUT_FILENO, &mut to_stdout.borrow_mut()) {
+                stdout_open = false;
+                to_stdout.borrow_mut().clear();
+            }
+        }
+        if !master_eof && !to_master.is_empty() {
+            if !drain_nonblocking_fd(master, &mut to_master) {
+                stdin_open = false;
+                to_master.clear();
+            }
+        }
+
+        if master_eof && to_stdout.borrow().is_empty() {
+            break;
+        }
+
+        let stdout_queued = to_stdout.borrow().len();
+        let mut master_events: libc::c_short = 0;
+        if !master_eof && stdout_queued < MAX_QUEUE_BYTES {
+            master_events |= libc::POLLIN;
+        }
+        if !master_eof && !to_master.is_empty() {
+            master_events |= libc::POLLOUT;
+        }
+        let stdout_events: libc::c_short = if stdout_open && stdout_queued > 0 {
+            libc::POLLOUT
+        } else {
+            0
+        };
+        let stdin_events: libc::c_short = if stdin_open && !master_eof && to_master.len() < MAX_QUEUE_BYTES {
+            libc::POLLIN
+        } else {
+            0
+        };
+
         let mut fds = [
             libc::pollfd {
                 fd: master,
-                events: libc::POLLIN,
+                events: master_events,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: libc::STDOUT_FILENO,
+                events: stdout_events,
                 revents: 0,
             },
             libc::pollfd {
                 fd: libc::STDIN_FILENO,
-                events: libc::POLLIN,
+                events: stdin_events,
                 revents: 0,
             },
         ];
-        let nfds: libc::nfds_t = if stdin_open { 2 } else { 1 };
-        let ready = unsafe { libc::poll(fds.as_mut_ptr(), nfds, POLL_TIMEOUT_MS) };
+        let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, POLL_TIMEOUT_MS) };
         if ready < 0 {
             let err = io::Error::last_os_error();
             if err.kind() == io::ErrorKind::Interrupted {
@@ -599,34 +702,104 @@ fn main() {
             break;
         }
         if ready == 0 {
-            if exited {
-                break;
+            if exited && (master_eof || to_stdout.borrow().is_empty()) {
+                if master_eof {
+                    break;
+                }
             }
             continue;
         }
-        if (fds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
-            let n = unsafe { libc::read(master, buf.as_mut_ptr().cast(), buf.len()) };
-            if n <= 0 {
+
+        if (fds[1].revents & (libc::POLLOUT | libc::POLLERR | libc::POLLHUP)) != 0 && stdout_open {
+            if !drain_nonblocking_fd(libc::STDOUT_FILENO, &mut to_stdout.borrow_mut()) {
+                stdout_open = false;
+                to_stdout.borrow_mut().clear();
+            }
+        }
+        if (fds[0].revents & libc::POLLOUT) != 0 && !master_eof && !to_master.is_empty() {
+            if !drain_nonblocking_fd(master, &mut to_master) {
+                stdin_open = false;
+                to_master.clear();
+            }
+        }
+        if !master_eof && (fds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
+            loop {
+                if to_stdout.borrow().len() >= MAX_QUEUE_BYTES {
+                    break;
+                }
+                let n = unsafe { libc::read(master, buf.as_mut_ptr().cast(), buf.len()) };
+                if n > 0 {
+                    let count = usize::try_from(n).unwrap_or(0);
+                    parser.feed(&buf[..count]);
+                    if stdout_open && !to_stdout.borrow().is_empty() {
+                        if !drain_nonblocking_fd(libc::STDOUT_FILENO, &mut to_stdout.borrow_mut()) {
+                            stdout_open = false;
+                            to_stdout.borrow_mut().clear();
+                        }
+                    }
+                    continue;
+                }
+                if n == 0 {
+                    master_eof = true;
+                    break;
+                }
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                if err.kind() == io::ErrorKind::WouldBlock {
+                    break;
+                }
+                // Linux returns EIO on PTY master once the slave side has closed.
+                master_eof = true;
                 break;
             }
-            let count = usize::try_from(n).unwrap_or(0);
-            parser.feed(&buf[..count]);
         }
-        if stdin_open && (fds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
-            let n = unsafe { libc::read(libc::STDIN_FILENO, buf.as_mut_ptr().cast(), buf.len()) };
-            if n <= 0 {
-                stdin_open = false;
-            } else {
-                let count = usize::try_from(n).unwrap_or(0);
-                if write_all_fd(master, &buf[..count]).is_err() {
-                    stdin_open = false;
+        if stdin_open && !master_eof && (fds[2].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
+            loop {
+                if to_master.len() >= MAX_QUEUE_BYTES {
+                    break;
                 }
+                let n = unsafe { libc::read(libc::STDIN_FILENO, buf.as_mut_ptr().cast(), buf.len()) };
+                if n > 0 {
+                    let count = usize::try_from(n).unwrap_or(0);
+                    to_master.extend(&buf[..count]);
+                    if !drain_nonblocking_fd(master, &mut to_master) {
+                        stdin_open = false;
+                        to_master.clear();
+                        break;
+                    }
+                    continue;
+                }
+                if n == 0 {
+                    stdin_open = false;
+                    break;
+                }
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                if err.kind() == io::ErrorKind::WouldBlock {
+                    break;
+                }
+                stdin_open = false;
+                break;
             }
         }
     }
 
-    restore_termios(libc::STDIN_FILENO, &saved_attrs);
     parser.flush();
+    restore_fd_flags(libc::STDIN_FILENO, saved_stdin_flags);
+    restore_fd_flags(libc::STDOUT_FILENO, saved_stdout_flags);
+    if stdout_open {
+        let mut q = to_stdout.borrow_mut();
+        if !q.is_empty() {
+            let slice = q.make_contiguous();
+            let _ = write_all_fd(libc::STDOUT_FILENO, slice);
+            q.clear();
+        }
+    }
+    restore_termios(libc::STDIN_FILENO, &saved_attrs);
     unsafe {
         libc::close(master);
     }
@@ -715,5 +888,49 @@ mod tests {
         assert_eq!(partial_prefix_length(b"abc\x1b]", PREFIX), 2);
         assert_eq!(partial_prefix_length(b"abc\x1b]52", PREFIX), 4);
         assert_eq!(partial_prefix_length(b"abc\x1b[0m", PREFIX), 0);
+    }
+
+    #[test]
+    fn nonblocking_drain_handles_partial_writes_and_backpressure() {
+        let mut fds = [-1i32; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let rd = fds[0];
+        let wr = fds[1];
+        let orig_wr = set_nonblocking(wr);
+        let orig_rd = set_nonblocking(rd);
+        assert!(orig_wr.is_some() && orig_rd.is_some());
+
+        // 512 KiB exceeds Linux's 64 KiB default pipe buffer, forcing EAGAIN partial writes.
+        let expected: Vec<u8> = (0..(512 * 1024)).map(|i| (i % 251) as u8).collect();
+        let mut queue: VecDeque<u8> = expected.iter().copied().collect();
+        let mut received: Vec<u8> = Vec::with_capacity(expected.len());
+        let mut tmp = [0u8; 8192];
+
+        let mut had_partial = false;
+        while !queue.is_empty() || received.len() < expected.len() {
+            if !queue.is_empty() {
+                assert!(drain_nonblocking_fd(wr, &mut queue));
+                if !queue.is_empty() {
+                    had_partial = true;
+                }
+            }
+            loop {
+                let n = unsafe { libc::read(rd, tmp.as_mut_ptr().cast(), tmp.len()) };
+                if n > 0 {
+                    received.extend_from_slice(&tmp[..(n as usize)]);
+                } else {
+                    break;
+                }
+            }
+        }
+
+        restore_fd_flags(wr, orig_wr);
+        restore_fd_flags(rd, orig_rd);
+        unsafe {
+            libc::close(rd);
+            libc::close(wr);
+        }
+        assert!(had_partial, "expected pipe backpressure to exercise EAGAIN partial drain");
+        assert_eq!(received, expected);
     }
 }

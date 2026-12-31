@@ -479,3 +479,19 @@ test("deactivateWebgl releases the addon while allowing re-activation", async ()
   assert.ok(api.terminal.webglAddon && api.terminal.webglAddon !== firstAddon);
   api.dispose();
 });
+
+test("proposeDimensions measures the viewport without mutating terminal grid", async () => {
+  const env = hardwareEnvironment();
+  const { createTerminal } = await loadTerminalEntry();
+  const api = createTerminal(env.host, { webgl: false });
+  api.fitGrid(90, 30);
+  const resizesBefore = api.terminal.stats.resizeCalls || 0;
+  globalThis.__termdeckWebglCols = 140;
+  const proposed = api.proposeDimensions();
+  assert.deepEqual(proposed, { cols: 140, rows: 24 });
+  assert.equal(api.terminal.cols, 90);
+  assert.equal(api.terminal.rows, 30);
+  assert.equal(api.terminal.stats.resizeCalls || 0, resizesBefore);
+  globalThis.__termdeckWebglCols = 80;
+  api.dispose();
+});
